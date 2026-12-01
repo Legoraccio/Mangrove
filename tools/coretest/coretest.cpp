@@ -595,7 +595,15 @@ static void TestWorktrees(const std::filesystem::path& dir) {
     CHECK(fw > 0 && lw > 0 && gw > 0);
     if (fw < 0 || lw < 0 || gw < 0) return;
     const Worktree &fwt = d->worktrees[(size_t)fw], &lwt = d->worktrees[(size_t)lw], &gwt = d->worktrees[(size_t)gw];
-    CHECK(!fwt.current && fwt.branch == L"feature" && fwt.commit >= 0 && WorktreeNote(fwt) == L"feature");
+    CHECK(!fwt.current && fwt.branch == L"feature" && fwt.commit >= 0 && WorktreeNote(fwt).empty());  // "repo-feature" says it
+    auto note = [](const wchar_t* folder, const wchar_t* branch) {
+        Worktree w;
+        w.path = Native(folder);
+        w.branch = branch;
+        return WorktreeNote(w);
+    };
+    CHECK(note(L"/w/compat-floor-1.1", L"compat-floor-1.1").empty() && note(L"/w/Mangrove-fix-typo", L"fix/typo").empty());
+    CHECK(note(L"/w/wa-master", L"feature") == L"feature" && note(L"/w/myfeature", L"feature") == L"feature");
     CHECK(lwt.locked && lwt.lockReason == L"on a USB disk" && WorktreeNote(lwt) == L"kept · locked");
     CHECK(gwt.prunable && gwt.detached && WorktreeNote(gwt) == L"missing" && WorktreeTip(gwt).find(L"gone") != std::wstring::npos);
     const int featureRef = FindRef(*d, RefKind::Local, L"feature"), mainRef = FindRef(*d, RefKind::Local, L"main");

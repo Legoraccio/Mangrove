@@ -2,6 +2,7 @@
 #include "platform.h"
 #include "text.h"
 #include <cstdlib>
+#include <cwchar>
 
 wchar_t StatusLetter(wchar_t st) {
     switch (st) {
@@ -47,9 +48,22 @@ std::wstring HistorySubtitle(const RepoData& d, int64_t fetchedAt) {
     return s;
 }
 
+// The folder's name says the branch already: "feature", or "<anything>-feature" ("Mangrove-fix-typo" for fix/typo).
+static bool NameSaysBranch(const std::wstring& folder, const std::wstring& branch) {
+    std::wstring b = branch;
+    for (wchar_t& c : b)
+        if (c < 32 || wcschr(L"/\\:*?\"<>|", c)) c = L'-';
+    const std::wstring name = ToLower(folder), want = ToLower(b);
+    if (name == want || name == ToLower(branch)) return true;
+    return name.size() > want.size() && name.compare(name.size() - want.size(), want.size(), want) == 0 && name[name.size() - want.size() - 1] == L'-';
+}
+
 std::wstring WorktreeNote(const Worktree& w) {
     if (w.prunable) return L"missing";
-    std::wstring s = w.bare ? std::wstring(L"bare") : !w.branch.empty() ? (w.branch == w.Name() ? std::wstring() : w.branch) : w.head.IsZero() ? std::wstring() : w.head.Hex(7);
+    std::wstring s = w.bare                 ? std::wstring(L"bare")
+                     : !w.branch.empty()    ? (NameSaysBranch(w.Name(), w.branch) ? std::wstring() : w.branch)
+                     : w.head.IsZero()      ? std::wstring()
+                                            : w.head.Hex(7);
     if (w.locked) s += s.empty() ? L"locked" : L" · locked";
     return s;
 }

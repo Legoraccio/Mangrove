@@ -12,7 +12,9 @@ std::wstring CommitMeta(const RepoData& d, const Commit& c);     // "Ada · 5 mi
 std::wstring LabelText(const RepoData& d, const Label& L);       // a branch or tag chip
 // "main · 1,234 commits · fetched 5 minutes ago"; fetchedAt: RepoSession::fetchedAt, when that is later
 std::wstring HistorySubtitle(const RepoData& d, int64_t fetchedAt = 0);
-std::wstring WorktreeNote(const Worktree& w);  // beside its name: its branch (when not the same), "1a2b3c4" when detached, "locked", "missing"
+// Beside its name: its branch (unless the folder's name says it: "feature", "repo-feature"), "1a2b3c4" when detached,
+// "locked", "missing".
+std::wstring WorktreeNote(const Worktree& w);
 std::wstring WorktreeTip(const Worktree& w);   // its folder, what is checked out there, locked or gone
 std::wstring WipSummary(const RepoData& d, const WorkStatus* st); // "3 unstaged · 1 staged · on main"
 std::wstring LineDelta(int32_t added, int32_t deleted);           // "+3 −1"; empty when nothing (or unknown)
