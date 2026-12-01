@@ -41,6 +41,7 @@ g switch -q -c fix/typo HEAD~1
 put README.md '# Sample app\n\nA small project used to try Mangrove.\n\n## Building\n\nRun make.\n'
 g commit -qam "Fix a typo in the readme"
 g switch -q main
+g worktree add -q "$work/sample-app-fix-typo" fix/typo  # a linked worktree: the sidebar lists it
 git init -q --bare "$work/origin.git"
 g remote add origin "$work/origin.git"
 g push -q -u origin main feature/login
