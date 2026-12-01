@@ -56,6 +56,7 @@ static NSString* AheadBehind(const Ref& r) {
 // An icon, a name and a number or note at the right.
 @interface MGSideCell : NSTableCellView
 @property(nonatomic, strong) NSTextField* note;
+@property(nonatomic, strong) NSLayoutConstraint* noteLimit;  // worktrees: their branch takes at most about half the row
 @end
 
 @implementation MGSideCell
@@ -85,6 +86,7 @@ static NSString* AheadBehind(const Ref& r) {
         [_note.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-4],
         [_note.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
     ]];
+    _noteLimit = [_note.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor multiplier:0.45];
     return self;
 }
 
@@ -443,6 +445,11 @@ static NSString* AheadBehind(const Ref& r) {
     v.textField.textColor = color;
     v.textField.toolTip = tip ? tip : it.kind == MGSideStash || it.kind == MGSideBranch || it.kind == MGSideTag ? it.title : nil;
     v.note.stringValue = note;
+    // A worktree's name matters more than its branch, which gives way first; counts are never cut.
+    const BOOL worktree = it.kind == MGSideWorktree;
+    [v.note setContentCompressionResistancePriority:worktree ? NSLayoutPriorityDefaultHigh : NSLayoutPriorityRequired
+                                     forOrientation:NSLayoutConstraintOrientationHorizontal];
+    v.noteLimit.active = worktree;
 }
 
 - (void)outlineViewSelectionDidChange:(NSNotification*)note {
