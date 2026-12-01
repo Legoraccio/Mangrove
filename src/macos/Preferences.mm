@@ -72,6 +72,7 @@ static NSGridView* Grid(NSArray<NSArray<NSView*>*>* rows) {
 
 @implementation MGGeneralPane {
     NSButton* _reopen;
+    NSButton* _autoFetch;
     NSPopUpButton* _pull;
     NSPopUpButton* _diff;
 }
@@ -79,6 +80,7 @@ static NSGridView* Grid(NSArray<NSArray<NSView*>*>* rows) {
 - (void)loadView {
     self.title = @"General";
     _reopen = [NSButton checkboxWithTitle:@"Reopen the repositories that were open" target:self action:@selector(changed:)];
+    _autoFetch = [NSButton checkboxWithTitle:@"Fetch automatically" target:self action:@selector(changed:)];
     _pull = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     for (const std::wstring& label : PullModeLabels()) [_pull addItemWithTitle:NS(label)];
     _diff = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
@@ -89,6 +91,8 @@ static NSGridView* Grid(NSArray<NSArray<NSView*>*>* rows) {
     }
     [self setContent:Grid(@[
         @[ RowLabel(@"At launch:"), _reopen ],
+        @[ RowLabel(@"Fetch:"), _autoFetch ],
+        @[ NSGridCell.emptyContentView, HelpLabel(NS(AutoFetchHelp()), 380) ],
         @[ RowLabel(@"Pull:"), _pull ],
         @[ NSGridCell.emptyContentView, HelpLabel(NS(PullModeHelp()), 380) ],
         @[ RowLabel(@"Diffs:"), _diff ],
@@ -98,6 +102,7 @@ static NSGridView* Grid(NSArray<NSArray<NSView*>*>* rows) {
 - (void)viewWillAppear {
     const Settings& s = AppSettings();
     _reopen.state = s.restoreTabs ? NSControlStateValueOn : NSControlStateValueOff;
+    _autoFetch.state = s.autoFetch ? NSControlStateValueOn : NSControlStateValueOff;
     [_pull selectItemAtIndex:std::clamp(s.pullMode, 0, 2)];
     [_diff selectItemAtIndex:s.diffSplit ? 1 : 0];
     [super viewWillAppear];
@@ -106,6 +111,7 @@ static NSGridView* Grid(NSArray<NSArray<NSView*>*>* rows) {
 - (void)changed:(id)sender {
     Settings& s = AppSettings();
     s.restoreTabs = _reopen.state == NSControlStateValueOn;
+    s.autoFetch = _autoFetch.state == NSControlStateValueOn;
     s.pullMode = (int)_pull.indexOfSelectedItem;
     s.diffSplit = _diff.indexOfSelectedItem == 1;
     SettingsChanged();

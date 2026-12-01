@@ -5,6 +5,7 @@
 #include "text.h"
 #include <chrono>
 #include <condition_variable>
+#include <cwchar>
 #include <cwctype>
 
 // ============================================================================ main thread
@@ -60,12 +61,6 @@ std::wstring PullSummary(const std::string& out) {
         last = Widen(line);
     }
     return last;
-}
-
-int32_t FindCommit(const RepoData& d, const Oid& id) {
-    for (size_t i = 0; i < d.commits.size(); ++i)
-        if (d.commits[i].id == id) return (int32_t)i;
-    return -1;
 }
 
 // First line = summary, the rest (after the blank line) = description.
@@ -187,10 +182,10 @@ void RepoSession::StartLoad(bool refresh) {
     loadStart = NowMs();
     const uint64_t s = ++seq;
     const std::wstring p = path, safe = AppSettings().SafeDirFor(path);
-    const bool head = headOnly;
+    const bool head = headOnly, again = refreshing;
     const double t0 = NowMs();
     std::weak_ptr<RepoSession> wk = shared_from_this();
-    std::thread([wk, s, p, safe, head, t0] {
+    std::thread([wk, s, p, safe, head, again, t0] {
         // The working-tree status runs alongside the history load.
         std::shared_ptr<WorkStatus> st;
         std::mutex m;
@@ -206,6 +201,13 @@ void RepoSession::StartLoad(bool refresh) {
             cv.notify_one();
         });
         std::shared_ptr<RepoData> data = LoadRepository(p, safe, head);
+        // Git can fail for a moment (another program busy with the repository, the computer waking from sleep):
+        // it is asked again before the failure is shown, a few times for a repository that was open already.
+        static constexpr int kRetryMs[] = { 400, 1500, 4000 };
+        for (int k = 0; k < (again ? 3 : 1) && !data->error.empty() && data->untrustedPath.empty(); ++k) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(kRetryMs[k]));
+            data = LoadRepository(p, safe, head);
+        }
         std::shared_ptr<Graph> graph;
         bool withStatus = false;
         if (data->error.empty()) {
@@ -213,7 +215,8 @@ void RepoSession::StartLoad(bool refresh) {
                 std::unique_lock<std::mutex> lk(m);
                 withStatus = cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return done; });
             }
-            graph = std::make_shared<Graph>(BuildGraph(*data, withStatus && st && st->Dirty()));
+            withStatus = withStatus && st && st->valid;  // a status git couldn't give leaves the one shown
+            graph = std::make_shared<Graph>(BuildGraph(*data, withStatus && st->Dirty()));
         }
         std::shared_ptr<WorkStatus> stNow = withStatus ? st : nullptr;
         const double ms = NowMs() - t0;
@@ -237,6 +240,13 @@ void RepoSession::OnLoaded(std::shared_ptr<RepoData> d, std::shared_ptr<Graph> g
     refreshing = false;
     lastLoadRefresh = refresh;
     if (!d->error.empty()) {
+        // A refresh that still fails keeps what is shown while the folder is there: the next one (a change, the
+        // window coming to the front) tries again, as the refs it would show are still unseen.
+        if (refresh && data && d->untrustedPath.empty() && DirExists(path)) {
+            recheck = false;
+            Note(L"Couldn't refresh " + title, d->error, true);
+            return;
+        }
         error = d->error;
         untrusted = d->untrustedPath;
         data.reset();
@@ -289,10 +299,15 @@ void RepoSession::OnLoaded(std::shared_ptr<RepoData> d, std::shared_ptr<Graph> g
     AppSettings().AddRecent(d->root);
     RequestDetails();
     Emit(SessionEvent::Loaded);
+    if (recheck) {  // something changed while this load ran: it may have read the refs before
+        recheck = false;
+        CheckForChanges();
+    }
+    if (autoFetchWanted) AutoFetch();
 }
 
 void RepoSession::OnStatus(std::shared_ptr<WorkStatus> st, std::shared_ptr<Graph> g) {
-    if (!data || !st) return;
+    if (!data || !st || !st->valid) return;  // git couldn't tell: the status shown stays
     status = st;
     wipRowDelta = 0;
     PrefillMergeMessage();
@@ -312,7 +327,12 @@ void RepoSession::OnStatus(std::shared_ptr<WorkStatus> st, std::shared_ptr<Graph
 }
 
 void RepoSession::CheckForChanges() {
-    if (!data || loading || opBusy) return;  // an operation in progress reloads when it ends
+    if (!data) return;
+    if (loading) {  // the load may have read the refs already: look again when it ends
+        recheck = true;
+        return;
+    }
+    if (opBusy) return;  // an operation in progress reloads when it ends
     std::weak_ptr<RepoSession> wk = shared_from_this();
     std::shared_ptr<RepoData> d = data;
     const uint64_t s = seq, oldStamp = refsStamp;
@@ -495,7 +515,7 @@ void RepoSession::RunOp(int button, const std::wstring& label, std::function<OpO
     opStart = NowMs();
     std::weak_ptr<RepoSession> wk = shared_from_this();
     auto lastPost = std::make_shared<std::atomic<double>>(0.0);
-    OpCtx ctx{ data->root, data->safeDir, nullptr, LoadAccounts() };
+    OpCtx ctx{ data->root, data->safeDir, nullptr, LoadAccounts(), net };
     ctx.progress = [wk, lastPost](const std::string& line) {
         const double now = NowMs();
         if (now - lastPost->load() < 50) return;  // ~20 updates per second are plenty
@@ -584,6 +604,7 @@ bool RepoSession::CanRun(int b, std::wstring* tip) const {
         return true;
     case ActFetch:
         if (d.remotes.empty()) { tp = L"This repository has no remotes"; return false; }
+        if (autoFetching) { tp = L"Fetching…"; return false; }
         tp = L"Fetch all remotes (branches deleted there are pruned)";
         return true;
     default:
@@ -593,8 +614,54 @@ bool RepoSession::CanRun(int b, std::wstring* tip) const {
 
 // ---- remotes
 
+void RepoSession::AutoFetch() {
+    if (IsStart() || !AppSettings().autoFetch) return;
+    if (!data || loading) {  // the window came to the front before the repository was read: once it is
+        autoFetchWanted = true;
+        return;
+    }
+    autoFetchWanted = false;
+    if (data->remotes.empty() || autoFetching || opBusy) return;
+    // The last fetch, whoever made it (a terminal, an editor): FETCH_HEAD's time now.
+    int64_t last = std::max(data->fetchTime, fetchedAt);
+    for (const std::wstring* dir : { &data->gitDir, &data->commonDir })
+        if (int64_t t = 0; StatFile(PathJoin(*dir, L"FETCH_HEAD"), &t, nullptr)) {
+            last = std::max(last, t);
+            break;
+        }
+    const double now = NowMs();
+    if (UnixNow() - last < 5 * 60) return;
+    if (autoFetchTried > 0 && now - autoFetchTried < (autoFetchFailed ? 60e3 : 5 * 60e3)) return;  // tried a moment ago (offline?)
+    autoFetching = true;
+    autoFetchTried = now;
+    std::weak_ptr<RepoSession> wk = shared_from_this();
+    const std::wstring root = data->root, safe = data->safeDir, gitDir = data->gitDir, commonDir = data->commonDir;
+    std::thread([wk, root, safe, gitDir, commonDir, accounts = LoadAccounts(), one = net] {
+        // Nothing may ask for a password or a passphrase meanwhile: the credential manager, git and ssh stay quiet.
+        std::vector<std::string> env = GitAuthEnvironment(accounts);
+        for (const char* kv : { "GCM_INTERACTIVE=never", "GIT_ASKPASS=", "SSH_ASKPASS_REQUIRE=never" }) env.emplace_back(kv);
+        const uint64_t before = RefsStamp(gitDir, commonDir);
+        GitOpResult r;
+        {
+            std::lock_guard<std::mutex> lk(*one);
+            r = RunGitOp(root, safe, L"fetch --all --prune --quiet", nullptr, env);
+        }
+        const bool moved = RefsStamp(gitDir, commonDir) != before;
+        RunOnMain([wk, ok = r.ok(), moved] {
+            auto self = wk.lock();
+            if (!self) return;
+            self->autoFetching = false;
+            self->autoFetchFailed = !ok;
+            if (ok) self->fetchedAt = UnixNow();
+            if (moved && !self->opBusy) self->StartLoad(true);  // an operation running reloads when it ends
+            self->Emit(SessionEvent::Operation);
+        });
+    }).detach();
+    Emit(SessionEvent::Operation);
+}
+
 void RepoSession::Fetch() {
-    if (!data || opBusy) return;
+    if (!data || opBusy || autoFetching) return;
     if (data->remotes.empty()) {
         Note(L"Nothing to fetch", L"This repository has no remotes.", true);
         return;
@@ -755,9 +822,21 @@ void RepoSession::DropStash(int index) {
 // ---- checkout and branches
 
 void RepoSession::CheckoutRef(int ri) {
-    if (!data || opBusy || ri < 0 || ri >= (int)data->refs.size()) return;
+    if (!data || ri < 0 || ri >= (int)data->refs.size()) return;
     const RepoData& d = *data;
     const Ref& r = d.refs[(size_t)ri];
+    if (const int wt = WorktreeOfRef(ri); wt >= 0) {  // git checks a branch out in one working tree only: that one opens
+        const Worktree& w = d.worktrees[(size_t)wt];
+        if (w.prunable) {
+            Note(L"Can't check out " + w.branch, L"It is checked out in the worktree " + w.path +
+                                                    L", whose folder is gone. Remove that worktree from Worktrees to check it out here.", true);
+            return;
+        }
+        openWorktree = w.path;
+        Emit(SessionEvent::OpenWorktree);
+        return;
+    }
+    if (opBusy) return;
     std::wstring args, label, created;
     switch (r.kind) {
     case RefKind::Local:
@@ -859,6 +938,10 @@ bool RepoSession::CanCheckout(int32_t commit, std::wstring* tip) const {
         tp = tr.kind == RefKind::Local ? L"Switch to " + tr.name
              : hasLocal               ? L"Switch to " + tr.branch
                                       : L"Create " + tr.branch + L" tracking " + tr.name;
+        if (const int wt = WorktreeOfRef(target); wt >= 0) {
+            tp = L"Open the worktree " + d.worktrees[(size_t)wt].Name() + L", where " + tr.branch + L" is checked out";
+            return true;
+        }
     } else if (commit == d.headCommit) {
         tp = d.detached ? L"HEAD is already at this commit" : L"Already checked out";
         return false;
@@ -1050,6 +1133,11 @@ void RepoSession::DeleteBranch(const std::wstring& local, const std::wstring& re
         Note(L"Can't delete " + loc->name, L"It is the branch checked out: switch to another branch first.", true);
         return;
     }
+    if (loc && loc->worktree >= 0 && loc->worktree < (int32_t)d.worktrees.size()) {
+        Note(L"Can't delete " + loc->name, L"It is checked out in the worktree " + d.worktrees[(size_t)loc->worktree].path +
+                                               L": remove that worktree, or switch it to another branch, first.", true);
+        return;
+    }
     const std::wstring name = loc ? loc->name : L"", sha = loc ? loc->target.Hex() : L"", upstream = loc ? loc->upstream : L"";
     const std::wstring remoteName = rem ? rem->remote : L"", remoteBranch = rem ? rem->branch : L"", remoteRef = rem ? rem->name : L"";
     const std::wstring what = loc && rem ? name + L" and " + remoteRef : loc ? name : remoteRef;
@@ -1088,6 +1176,198 @@ void RepoSession::DeleteBranch(const std::wstring& local, const std::wstring& re
             o.undo.upstream = upstream;
             o.undo.redoArgs = L"branch -D " + QuoteArg(name);
         }
+        return o;
+    });
+}
+
+// ---- working trees
+
+int RepoSession::WorktreeOf(const std::wstring& p) const {
+    if (!data) return -1;
+    const std::wstring want = NormalizePath(p);
+    for (size_t i = 0; i < data->worktrees.size(); ++i)
+        if (SamePath(data->worktrees[i].path, want)) return (int)i;
+    return -1;
+}
+
+int RepoSession::WorktreeOfRef(int ri) const {
+    if (!data || ri < 0 || ri >= (int)data->refs.size()) return -1;
+    const RepoData& d = *data;
+    const Ref& r = d.refs[(size_t)ri];
+    const int local = r.kind == RefKind::Local ? ri : r.kind == RefKind::Remote ? FindRef(d, RefKind::Local, r.branch) : -1;
+    const int32_t wt = local >= 0 ? d.refs[(size_t)local].worktree : -1;
+    return wt >= 0 && wt < (int32_t)d.worktrees.size() ? wt : -1;
+}
+
+std::wstring RepoSession::NewWorktreeName(int ri, int32_t commit) const {
+    if (!data) return L"";
+    const RepoData& d = *data;
+    std::wstring repo = d.worktrees.empty() ? d.name : d.worktrees[0].Name();  // the main working tree's name
+    if (repo.size() > 4 && repo.compare(repo.size() - 4, 4, L".git") == 0) repo.resize(repo.size() - 4);  // a bare repository
+    std::wstring what;
+    if (ri >= 0 && ri < (int)d.refs.size()) what = d.refs[(size_t)ri].kind == RefKind::Remote ? d.refs[(size_t)ri].branch : d.refs[(size_t)ri].name;
+    else if (commit >= 0 && commit < (int32_t)d.commits.size()) what = d.commits[(size_t)commit].id.Hex(7);
+    for (wchar_t& c : what)
+        if (c < 32 || wcschr(L"/\\:*?\"<>|", c)) c = L'-';
+    return repo + (what.empty() ? L"" : L"-" + what);
+}
+
+std::wstring RepoSession::NewWorktreeFolder(const std::wstring& parent, int ri, int32_t commit) const {
+    if (!data || TrimW(parent).empty()) return L"";
+    const std::wstring base = PathJoin(NormalizePath(TrimW(parent)), NewWorktreeName(ri, commit));
+    std::wstring folder = base;
+    for (int n = 2; FileExists(folder) && n < 1000; ++n) folder = base + L"-" + std::to_wstring(n);
+    return folder;
+}
+
+std::wstring RepoSession::WorktreeParent() const {
+    if (!data) return L"";
+    const std::wstring main = data->worktrees.empty() ? data->root : data->worktrees[0].path;
+    const size_t s = main.find_last_of(L"\\/");
+    return s == std::wstring::npos ? main : NormalizePath(main.substr(0, s + 1));
+}
+
+std::wstring RepoSession::CanAddWorktree(int ri, int32_t commit) const {
+    if (!data) return L"The repository isn't loaded yet.";
+    if (opBusy) return opLabel + L"…";
+    const RepoData& d = *data;
+    if (ri >= 0 && ri < (int)d.refs.size() && d.refs[(size_t)ri].kind != RefKind::Tag) {
+        const Ref& r = d.refs[(size_t)ri];
+        const int local = r.kind == RefKind::Local ? ri : FindRef(d, RefKind::Local, r.branch);
+        if (local >= 0 && d.refs[(size_t)local].head) return L"'" + r.branch + L"' is checked out here.";
+        if (const int wt = WorktreeOfRef(ri); wt >= 0) return L"'" + r.branch + L"' is checked out in " + d.worktrees[(size_t)wt].path + L".";
+        return L"";
+    }
+    const int32_t at = ri >= 0 && ri < (int)d.refs.size() ? d.refs[(size_t)ri].commit : commit;
+    if (at < 0 || at >= (int32_t)d.commits.size() || (d.commits[(size_t)at].flags & CF_STASH)) return L"Only branches and commits can be checked out in a worktree.";
+    return L"";
+}
+
+WorktreeFor RepoSession::WorktreeTarget(int ri, int32_t commit) const {
+    WorktreeFor w;
+    if (!data) return w;
+    if (ri >= 0 && ri < (int)data->refs.size()) {
+        w.kind = data->refs[(size_t)ri].kind;
+        w.ref = data->refs[(size_t)ri].name;
+        w.commit = data->refs[(size_t)ri].target;
+    } else if (commit >= 0 && commit < (int32_t)data->commits.size()) {
+        w.commit = data->commits[(size_t)commit].id;
+    }
+    return w;
+}
+
+std::wstring RepoSession::AddWorktree(const std::wstring& parent, const WorktreeFor& want) {
+    if (!data) return L"The repository isn't loaded yet.";
+    const int ri = want.ref.empty() ? -1 : FindRef(*data, want.kind, want.ref);
+    const int32_t commit = want.ref.empty() ? FindCommit(*data, want.commit) : -1;
+    if (!want.ref.empty() && ri < 0) return L"'" + want.ref + L"' isn't there any more.";
+    if (std::wstring why = CanAddWorktree(ri, commit); !why.empty()) return why;
+    const RepoData& d = *data;
+    const std::wstring folder = NewWorktreeFolder(parent, ri, commit);
+    if (folder.empty()) return L"Choose the folder where the worktree goes.";
+    std::wstring args = L"worktree add ", what;
+    const Ref* r = ri >= 0 && ri < (int)d.refs.size() ? &d.refs[(size_t)ri] : nullptr;
+    if (r && r->kind == RefKind::Local) {
+        args += QuoteArg(folder) + L" " + QuoteArg(r->name);
+        what = L"“" + r->name + L"” is checked out there.";
+    } else if (r && r->kind == RefKind::Remote) {
+        if (FindRef(d, RefKind::Local, r->branch) >= 0) {  // as Check out does: the local branch of that name
+            args += QuoteArg(folder) + L" " + QuoteArg(r->branch);
+            what = L"“" + r->branch + L"” is checked out there.";
+        } else {
+            args += L"--track -b " + QuoteArg(r->branch) + L" " + QuoteArg(folder) + L" " + QuoteArg(r->full);
+            what = L"The new branch “" + r->branch + L"”, tracking " + r->name + L", is checked out there.";
+        }
+    } else {
+        const int32_t at = r ? r->commit : commit;
+        const std::wstring sha = d.commits[(size_t)at].id.Hex();
+        args += L"--detach " + QuoteArg(folder) + L" " + sha;
+        what = L"HEAD is detached there at " + (r ? r->name + L" (" + sha.substr(0, 7) + L")" : sha.substr(0, 7)) + L".";
+    }
+    std::weak_ptr<RepoSession> wk = shared_from_this();
+    RunOp(-1, L"Creating the worktree " + BaseName(folder), [args, folder, what, wk](const OpCtx& c) {
+        OpOutcome o;
+        const GitOpResult r = c.Run(args);
+        if (!r.ok()) {
+            o.title = L"Couldn't create the worktree";
+            o.message = GitErrorText(r);
+            return o;
+        }
+        o.ok = true;
+        o.title = L"Created the worktree " + BaseName(folder);
+        o.message = what + L"\n" + folder;
+        o.then = [wk, folder] {
+            if (auto self = wk.lock()) {
+                self->openWorktree = folder;
+                self->Emit(SessionEvent::OpenWorktree);
+            }
+        };
+        return o;
+    });
+    return L"";
+}
+
+std::wstring RepoSession::CanRemoveWorktree(int i) const {
+    if (!data || i < 0 || i >= (int)data->worktrees.size()) return L"There is no such worktree.";
+    const Worktree& w = data->worktrees[(size_t)i];
+    if (w.main) return L"The main working tree holds the repository: it can't be removed.";
+    if (w.current) return L"It is the worktree open here: open another one to remove it.";
+    if (w.locked) return L"It is locked" + (w.lockReason.empty() ? std::wstring() : L" (" + w.lockReason + L")") + L": unlock it first.";
+    if (opBusy) return opLabel + L"…";
+    return L"";
+}
+
+void RepoSession::RemoveWorktree(const std::wstring& p, bool force) {
+    const int i = WorktreeOf(p);
+    if (i < 0) return;
+    if (const std::wstring why = CanRemoveWorktree(i); !why.empty()) {
+        Note(L"Can't remove the worktree", why, true);
+        return;
+    }
+    const Worktree w = data->worktrees[(size_t)i];
+    std::weak_ptr<RepoSession> wk = shared_from_this();
+    RunOp(-1, L"Removing the worktree " + w.Name(), [w, force, wk](const OpCtx& c) {
+        OpOutcome o;
+        // A folder that is gone can't be removed: git forgets it (and any other one gone, unless locked).
+        const GitOpResult r = c.Run(w.prunable ? std::wstring(L"worktree prune")
+                                               : L"worktree remove " + std::wstring(force ? L"--force " : L"") + QuoteArg(w.path));
+        if (!r.ok() && !force && Contains(r.err, "modified or untracked files")) {
+            o.quiet = true;  // the app asks whether to delete them with it
+            o.statusOnly = true;
+            o.then = [wk, path = w.path] {
+                if (auto self = wk.lock()) {
+                    self->worktreeAsked = path;
+                    self->Emit(SessionEvent::WorktreeHasChanges);
+                }
+            };
+            return o;
+        }
+        if (!r.ok()) {
+            o.title = L"Couldn't remove the worktree " + w.Name();
+            o.message = GitErrorText(r);
+            return o;
+        }
+        o.ok = true;
+        o.title = L"Removed the worktree " + w.Name();
+        o.message = w.prunable ? std::wstring(L"Its folder was already gone: Git forgot it.") : L"Its folder was deleted.";
+        if (!w.branch.empty()) o.message += L" The branch " + w.branch + L" stays.";
+        return o;
+    });
+}
+
+void RepoSession::LockWorktree(const std::wstring& p, bool lock) {
+    const int i = WorktreeOf(p);
+    if (i < 0 || !data || opBusy || data->worktrees[(size_t)i].main) return;
+    const Worktree w = data->worktrees[(size_t)i];
+    RunOp(-1, (lock ? L"Locking the worktree " : L"Unlocking the worktree ") + w.Name(), [w, lock](const OpCtx& c) {
+        OpOutcome o;
+        const GitOpResult r = c.Run((lock ? L"worktree lock " : L"worktree unlock ") + QuoteArg(w.path));
+        o.ok = r.ok();
+        o.title = o.ok ? (lock ? L"Locked the worktree " : L"Unlocked the worktree ") + w.Name()
+                       : (lock ? L"Couldn't lock the worktree " : L"Couldn't unlock the worktree ") + w.Name();
+        o.message = !o.ok ? GitErrorText(r)
+                    : lock ? L"Git keeps it, also while its folder can't be found (on a disk that isn't connected)."
+                           : L"It can be removed now; Git forgets it if its folder goes.";
         return o;
     });
 }

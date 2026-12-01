@@ -567,6 +567,44 @@ int FindRef(const RepoData& d, RefKind kind, const std::wstring& name) {
     return -1;
 }
 
+int32_t FindCommit(const RepoData& d, const Oid& id) {
+    for (size_t i = 0; i < d.commits.size(); ++i)
+        if (d.commits[i].id == id) return (int32_t)i;
+    return -1;
+}
+
+std::wstring Worktree::Name() const { return BaseName(path); }
+
+std::vector<Worktree> ParseWorktrees(std::string_view s) {
+    std::vector<Worktree> out;
+    for (size_t p = 0; p < s.size();) {
+        size_t e = s.find('\n', p);
+        if (e == std::string_view::npos) e = s.size();
+        std::string_view line = s.substr(p, e - p);
+        p = e + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        const size_t sp = line.find(' ');
+        const std::string_view key = line.substr(0, sp), value = sp == std::string_view::npos ? std::string_view() : line.substr(sp + 1);
+        if (key == "worktree") {
+            out.emplace_back();
+            out.back().path = NormalizePath(Widen(value));
+            out.back().main = out.size() == 1;
+            continue;
+        }
+        if (out.empty()) continue;
+        Worktree& w = out.back();
+        if (key == "HEAD") Oid::Parse(value.data(), value.size(), w.head);
+        else if (key == "branch") w.branch = Widen(value.substr(0, 11) == "refs/heads/" ? value.substr(11) : value);
+        else if (key == "detached") w.detached = true;
+        else if (key == "bare") w.bare = true;
+        else if (key == "locked") {
+            w.locked = true;
+            w.lockReason = Widen(value);
+        } else if (key == "prunable") w.prunable = true;
+    }
+    return out;
+}
+
 std::shared_ptr<RepoData> LoadRepository(const std::wstring& path, const std::wstring& safeDir, bool headOnly) {
     auto d = std::make_shared<RepoData>();
     const double t0 = NowMs();
@@ -576,8 +614,8 @@ std::shared_ptr<RepoData> LoadRepository(const std::wstring& path, const std::ws
 
     // 1. Validate and locate the repository, resolve HEAD.
     std::string out, err;
-    RunGit(path, Git(safeDir, L"rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir --verify -q HEAD"),
-           &out, &err);
+    const int code = RunGit(path, Git(safeDir, L"rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir --verify -q HEAD"),
+                            &out, &err);
     std::vector<std::string_view> lines;
     for (size_t p = 0; p < out.size();) {
         size_t e = out.find('\n', p);
@@ -594,8 +632,13 @@ std::shared_ptr<RepoData> LoadRepository(const std::wstring& path, const std::ws
             if (q2 != std::string::npos) d->untrustedPath = Widen(std::string_view(err).substr(q1 + 1, q2 - q1 - 1));
             else d->untrustedPath = path;
             d->error = L"This repository belongs to another user account, so Git refuses to read it until you trust it.";
-        } else {
-            d->error = err.empty() ? L"This folder is not a Git repository." : FirstErrorLine(err);
+        } else if (!err.empty()) {
+            d->error = FirstErrorLine(err);
+        } else {  // git always explains a folder it can't read: this one stopped without a word (crashed, or was stopped)
+            wchar_t num[16];
+            if (code >= 0 && code < 256) std::swprintf(num, std::size(num), L"%d", code);
+            else std::swprintf(num, std::size(num), L"0x%08X", (unsigned)code);
+            d->error = std::wstring(L"Git stopped without an answer (exit code ") + num + L").";
         }
         d->msTotal = NowMs() - t0;
         return d;
@@ -611,13 +654,14 @@ std::shared_ptr<RepoData> LoadRepository(const std::wstring& path, const std::ws
         if (StatFile(PathJoin(*dir, L"FETCH_HEAD"), &d->fetchTime, nullptr)) break;
     const std::wstring& root = d->root;
 
-    // 2. Refs and stashes in parallel with the (streamed) commit log.
-    std::string refsOut, stashOut;
+    // 2. Refs, stashes and working trees in parallel with the (streamed) commit log.
+    std::string refsOut, stashOut, worktreesOut;
     std::thread tRefs([&] {
         RunGit(root, Git(safeDir, L"for-each-ref --format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00"
                                   L"%(*objecttype)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(HEAD)%00%(symref) "
                                   L"refs/heads refs/remotes refs/tags"),
                &refsOut, nullptr);
+        RunGit(root, Git(safeDir, L"worktree list --porcelain"), &worktreesOut, nullptr);
     });
     std::string remotesOut;
     std::thread tStash([&] {
@@ -858,6 +902,25 @@ std::shared_ptr<RepoData> LoadRepository(const std::wstring& path, const std::ws
         std::string_view r = TrimSv(std::string_view(remotesOut).substr(p, e - p));
         if (!r.empty()) d->remotes.push_back(Widen(r));
         p = e + 1;
+    }
+
+    // 8. Working trees: the one loaded, the commits checked out in each, and the branches the others hold.
+    d->worktrees = ParseWorktrees(worktreesOut);
+    std::wstring here;  // the folder of this working tree as git keeps it (the linked ones: <gitDir>/gitdir names its .git)
+    if (d->gitDir != d->commonDir) {
+        std::string link;
+        if (ReadWholeFile(PathJoin(d->gitDir, L"gitdir"), link, 1u << 16)) {
+            std::wstring w = NormalizePath(Widen(TrimSv(link)));
+            if (BaseName(w) == L".git") w = NormalizePath(w.substr(0, w.size() - 4));
+            here = w;
+        }
+    }
+    for (size_t i = 0; i < d->worktrees.size(); ++i) {
+        Worktree& w = d->worktrees[i];
+        w.current = d->gitDir == d->commonDir ? w.main : (!here.empty() && SamePath(w.path, here)) || SamePath(w.path, d->root);
+        if (!w.head.IsZero()) w.commit = displayIndex(w.head);
+        if (w.current || w.branch.empty()) continue;
+        if (const int ri = FindRef(*d, RefKind::Local, w.branch); ri >= 0) d->refs[(size_t)ri].worktree = (int32_t)i;
     }
 
     BuildLabels(*d);

@@ -30,14 +30,26 @@ struct BranchPair {
     int local = -1, remote = -1;
 };
 
+// What a new working tree checks out, by name: it outlives a reload (the folder picker takes a while).
+struct WorktreeFor {
+    RefKind kind = RefKind::Local;
+    std::wstring ref;  // a branch or a tag ("feature", "origin/feature", "v1.0"); empty: the commit
+    Oid commit;
+};
+
 // Context handed to a git operation running on a worker thread.
 struct OpCtx {
     std::wstring root, safe;
     std::function<void(const std::string&)> progress;
-    std::vector<Account> accounts;  // as when the operation started
+    std::vector<Account> accounts;    // as when the operation started
+    std::shared_ptr<std::mutex> net;  // the session's network commands run one at a time (an automatic fetch may be running)
     GitOpResult Run(const std::wstring& args) const { return RunGitOp(root, safe, args, progress); }
     // fetch, pull, push: HTTPS requests to the accounts' servers carry their tokens
-    GitOpResult RunNet(const std::wstring& args) const { return RunGitOp(root, safe, args, progress, GitAuthEnvironment(accounts)); }
+    GitOpResult RunNet(const std::wstring& args) const {
+        std::unique_lock<std::mutex> one;
+        if (net) one = std::unique_lock<std::mutex>(*net);
+        return RunGitOp(root, safe, args, progress, GitAuthEnvironment(accounts));
+    }
 };
 
 struct OpOutcome {
@@ -68,6 +80,8 @@ enum class SessionEvent : uint8_t {
     Message,       // a commit message to offer: suggestion
     Committed,     // a commit or amend succeeded: the app clears its message fields
     PushRejected,  // push was rejected: offer to pull or to force push
+    WorktreeHasChanges,  // git kept a working tree because of its changes: ask whether to remove it anyway (worktreeAsked)
+    OpenWorktree,        // show a working tree in a tab of its own (openWorktree): made just now, or holding the branch asked for
 };
 
 struct Notice {
@@ -127,9 +141,17 @@ public:
     uint64_t refsStamp = 0;
     bool headOnly = false;  // only the history of the current branch
     bool IsStart() const { return path.empty(); }
+    // A load that fails is tried again for a few seconds (git busy, the computer waking from sleep). A refresh that
+    // still fails keeps what is shown and says why; only a repository whose folder is gone shows the error.
     void StartLoad(bool refresh);
     void CheckForChanges();  // reloads when refs moved, else re-reads the working tree
     void Trust();            // trusts the folder git refused (untrusted) and loads again
+
+    // ---- fetching by itself: when the app's window (or this tab) comes to the front, the remotes are fetched if
+    // the last fetch is more than five minutes old (AppSettings().autoFetch). Quiet: no notice, no password asked.
+    bool autoFetching = false;
+    int64_t fetchedAt = 0;  // when an automatic fetch that moved nothing ended (the history's "fetched ..." follows it)
+    void AutoFetch();
 
     // ---- selection: a commit (display index) or the uncommitted changes
     int32_t selCommit = -1;
@@ -199,6 +221,24 @@ public:
     int32_t CommitsOnlyOn(const std::vector<int>& refs) const;  // commits no other branch, tag or HEAD has; -1 when unknown
     // A local branch, a remote one or both, by name ("feature", "origin/feature"; empty: kept). The app asks first.
     void DeleteBranch(const std::wstring& local, const std::wstring& remote);
+
+    // ---- working trees (git worktree), by folder. A branch checked out in another one opens it (OpenWorktree).
+    std::wstring worktreeAsked;  // WorktreeHasChanges: the working tree git kept
+    std::wstring openWorktree;   // OpenWorktree: the folder to show
+    int WorktreeOf(const std::wstring& path) const;  // its index in data->worktrees, -1 when there is none
+    int WorktreeOfRef(int ref) const;                // where a branch (or a remote branch's local one) is checked out, other than here; -1
+    // A new working tree for a branch (local, or remote: its local branch, made when missing) or else a commit
+    // (detached), in a folder of its own inside `parent`: the repository's name and the branch's ("Mangrove-feature").
+    std::wstring NewWorktreeName(int ref, int32_t commit) const;
+    std::wstring NewWorktreeFolder(const std::wstring& parent, int ref, int32_t commit) const;  // "-2" and on when taken
+    std::wstring WorktreeParent() const;  // where the folder picker starts: beside the main working tree
+    std::wstring CanAddWorktree(int ref, int32_t commit) const;  // why not; empty when it can
+    WorktreeFor WorktreeTarget(int ref, int32_t commit) const;   // what to pass to AddWorktree once the folder is chosen
+    std::wstring AddWorktree(const std::wstring& parent, const WorktreeFor& what);  // why it can't; empty once started (it opens once made)
+    std::wstring CanRemoveWorktree(int index) const;  // why not (the main one, this one, a locked one); empty when it can
+    // The app asks first, and closes a tab showing it. One whose folder is gone is forgotten (git worktree prune).
+    void RemoveWorktree(const std::wstring& path, bool force);
+    void LockWorktree(const std::wstring& path, bool lock);
     void Undo();
     void Redo();
     void Stage(const std::vector<std::wstring>& paths, bool stage);  // paths empty = everything
@@ -231,6 +271,11 @@ protected:
 private:
     std::unique_ptr<RepoWatcher> watcher;
     std::wstring watchedRoot;
+    bool recheck = false;                                       // a change came while loading: look again once loaded
+    double autoFetchTried = 0;                                  // NowMs() when the last automatic fetch started
+    bool autoFetchFailed = false;
+    bool autoFetchWanted = false;                               // asked before the repository was loaded
+    std::shared_ptr<std::mutex> net = std::make_shared<std::mutex>();  // see OpCtx::net
     void OnLoaded(std::shared_ptr<RepoData> d, std::shared_ptr<Graph> g, std::shared_ptr<WorkStatus> st, double ms);
     void OnStatus(std::shared_ptr<WorkStatus> st, std::shared_ptr<Graph> g);
     void RunSearch();

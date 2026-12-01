@@ -116,7 +116,7 @@ void App::Paint() {
             if (rcDetail.w > 0) PaintDetails(*t);
             if (!t->diff.open) PaintRefPopup(*t);
         }
-        if (t->loading || t->opBusy || (t->inflight && !t->details)) anim = true;
+        if (t->loading || t->opBusy || t->autoFetching || (t->inflight && !t->details)) anim = true;
     }
     PaintToasts();
     PaintTooltip();
@@ -383,7 +383,7 @@ void App::PaintCommandBar() {
         }
         std::wstring tip;
         const bool enabled = ToolEnabled(t, c.id, &tip);
-        const bool running = t->opBusy && t->opButton == c.id;
+        const bool running = (t->opBusy && t->opButton == c.id) || (c.id == ActFetch && t->autoFetching);
         const float w = labels ? fullW(c) : c.badge > 0 ? DR(10) + DR(16) + DR(6) + badgeW(c.badge) + DR(8) : DR(36);
         const RectF b{ rx - w, by, w, bh };
         const bool hov = Hov(Hit::ToolButton, c.id);
@@ -738,6 +738,7 @@ void App::PaintNav(RepoTab& t) {
             case 1: gfx.Glyph(0xE753, ib, F::Icon16, Text); break;
             case 2: gfx.Glyph(0xE81E, ib, F::Icon16, Text); break;
             case 3: gfx.Glyph(0xE8EC, ib, F::Icon16, Text); break;
+            case 5: gfx.Glyph(0xED25, ib, F::Icon16, Text); break;  // worktrees
             default: gfx.Glyph(0xE8F1, ib, F::Icon16, Text); break;
             }
             RectF locate{};  // Branches: the button that shows the checked-out branch
@@ -785,6 +786,9 @@ void App::PaintNav(RepoTab& t) {
         } else if (it->kind == SideKind::Stash && it->index >= 0) {
             const StashEntry& s = d.stashes[(size_t)it->index];
             sel = s.commit >= 0 && s.commit == t.selCommit && !t.selWip;
+        } else if (it->kind == SideKind::Worktree && it->index >= 0) {
+            const Worktree& w = d.worktrees[(size_t)it->index];
+            sel = w.commit >= 0 && w.commit == t.selCommit && !t.selWip;
         }
         if (sel) gfx.FillR(rr, DR(4), Subtle);
         else if (hov) gfx.FillR(rr, DR(4), Hover);
@@ -810,7 +814,12 @@ void App::PaintNav(RepoTab& t) {
             const float tx = recentItem ? rr.x + DR(38) : base + DR(20);
             if (it->kind == SideKind::Tag) gfx.Glyph(0xE8EC, { ix - DR(10), rr.y, DR(20), rr.h }, F::Icon12, TextSec);
             else if (ref.head) gfx.Glyph(0xE73E, { ix - DR(10), rr.y, DR(20), rr.h }, F::Icon12, Accent);
+            else if (ref.worktree >= 0 && !recentItem) gfx.Glyph(0xED25, { ix - DR(10), rr.y, DR(20), rr.h }, F::Icon12, TextSec);
             else if (!recentItem) BranchIcon(ix, rr.cy(), DR(13), TextSec);
+            if (hov && ref.worktree >= 0 && ref.worktree < (int32_t)d.worktrees.size()) {  // checked out in another worktree
+                tipText = L"Checked out in " + d.worktrees[(size_t)ref.worktree].path;
+                tipAnchor = rr;
+            }
             // commits to push and to pull, as arrows and counts; "gone" when the upstream was deleted
             auto count = [&](wchar_t arrow, int n) {
                 const std::wstring s = std::to_wstring(n);
@@ -842,6 +851,28 @@ void App::PaintNav(RepoTab& t) {
             gfx.Glyph(0xE8F1, { base - DR(4), rr.y, DR(20), rr.h }, F::Icon12, TextSec);
             gfx.Text(it->text, { base + DR(20), rr.y, right - (base + DR(20)), rr.h }, F::UI, Text);
             break;
+        case SideKind::Worktree: {
+            // The one open here has the check mark, as the checked-out branch; a locked one a lock, a missing one a warning.
+            const Worktree& w = d.worktrees[(size_t)it->index];
+            const RectF ib{ base - DR(4), rr.y, DR(20), rr.h };
+            if (w.current) gfx.Glyph(0xE73E, ib, F::Icon12, Accent);
+            else if (w.prunable) gfx.Glyph(0xE7BA, ib, F::Icon12, TextDim);
+            else if (w.locked) gfx.Glyph(0xE72E, ib, F::Icon12, TextSec);
+            else gfx.Glyph(0xED25, ib, F::Icon12, TextSec);
+            const float tx = base + DR(20);
+            float textR = right;
+            if (!it->sub.empty()) {  // the branch, or what keeps it: at most half of the row
+                const float sw = std::min(gfx.Measure(it->sub, F::Small) + 2, (right - tx) * 0.5f);
+                gfx.Text(it->sub, { right - sw, rr.y, sw, rr.h }, F::Small, w.prunable ? Deleted : TextDim);
+                textR = right - sw - DR(8);
+            }
+            gfx.Text(it->text, { tx, rr.y, textR - tx, rr.h }, w.current ? F::UISemi : F::UI, w.prunable ? TextDim : Text);
+            if (hov) {
+                tipText = w.path;
+                tipAnchor = rr;
+            }
+            break;
+        }
         default:
             break;
         }
@@ -948,7 +979,7 @@ void App::PaintHistoryHeader(RepoTab& t, const RectF& r) {
     // title and summary
     const float tw = left - (r.x + pad);
     gfx.Text(L"History", { r.x + pad, titleY, tw, DR(36) }, F::PageTitle, Text);
-    const std::wstring sub = HistorySubtitle(d);
+    const std::wstring sub = HistorySubtitle(d, t.fetchedAt);
     const float sw = std::min(gfx.Measure(sub, F::Small), tw);
     gfx.Text(sub, { r.x + pad, titleY + DR(38), tw, DR(17) }, F::Small, TextDim);
     if (t.loading) Spinner(r.x + pad + sw + DR(14), titleY + DR(38) + DR(8.5f), DR(5));

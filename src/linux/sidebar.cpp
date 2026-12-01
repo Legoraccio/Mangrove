@@ -1,5 +1,6 @@
-// The sidebar: the two pages (uncommitted changes, history), then the branches, the remotes, the tags, the
-// stashes and the submodules, as a tree that opens and closes. Picking an item selects its commit in the history.
+// The sidebar: the two pages (uncommitted changes, history), then the branches, the worktrees, the remotes, the
+// tags, the stashes and the submodules, as a tree that opens and closes. Picking an item selects its commit in the
+// history.
 
 #include "LinuxUI.h"
 
@@ -7,7 +8,7 @@
 
 namespace {
 
-enum class Kind : uint8_t { Group, Page, Folder, Remote, Branch, Tag, Stash, Submodule };
+enum class Kind : uint8_t { Group, Page, Folder, Remote, Branch, Tag, Stash, Submodule, Worktree };
 
 struct Item {
     Kind kind = Kind::Page;
@@ -122,6 +123,7 @@ public:
         const RepoData& d = *s->data;
         if ((it.kind == Kind::Branch || it.kind == Kind::Tag) && it.index >= 0 && it.index < (int)d.refs.size()) return d.refs[(size_t)it.index].commit;
         if (it.kind == Kind::Stash && it.index >= 0 && it.index < (int)d.stashes.size()) return d.stashes[(size_t)it.index].commit;
+        if (it.kind == Kind::Worktree && it.index >= 0 && it.index < (int)d.worktrees.size()) return d.worktrees[(size_t)it.index].commit;
         return -1;
     }
     bool Selectable(const Item& it) const {
@@ -130,7 +132,8 @@ public:
         case Kind::Page: return s && s->data && (it.index == 1 || (s->graph && s->graph->hasWip));
         case Kind::Branch:
         case Kind::Tag:
-        case Kind::Stash: return CommitOf(it) >= 0;
+        case Kind::Stash:
+        case Kind::Worktree: return CommitOf(it) >= 0;
         default: return false;
         }
     }
@@ -148,6 +151,12 @@ void SidebarView::Rebuild() {
         Item branches = MakeItem(Kind::Group, "Branches", "branches", -1);
         AddTree(branches, LocalBranchTree(d), Kind::Branch);
         roots.push_back(std::move(branches));
+        if (d.worktrees.size() > 1) {  // only when there are others than the main one
+            Item group = MakeItem(Kind::Group, "Worktrees", "worktrees", -1);
+            for (size_t i = 0; i < d.worktrees.size(); ++i)
+                group.children.push_back(MakeItem(Kind::Worktree, U8(d.worktrees[i].Name()), "worktree/" + U8(d.worktrees[i].path), (int)i));
+            roots.push_back(std::move(group));
+        }
         if (!d.remotes.empty()) {
             Item remotes = MakeItem(Kind::Group, "Remotes", "remotes", -1);
             const TreeNode tree = RemoteTree(d);
@@ -340,6 +349,7 @@ void SidebarView::Draw(GtkSnapshot* s, float w, float h) {
         // icon, name, and a number or note at the right
         const char* icon = "mg-branch-symbolic";
         std::string note;
+        GdkRGBA noteColor = dim;
         const PangoFontDescription* font = Font().ui;
         GdkRGBA color = Pal().fg, iconColor = Pal().Fg(0.8f);
         switch (it.kind) {
@@ -360,9 +370,26 @@ void SidebarView::Draw(GtkSnapshot* s, float w, float h) {
                     icon = "object-select-symbolic";
                     iconColor = Pal().accentText;
                     font = Font().medium;
+                } else if (ref.worktree >= 0) {  // checked out in another worktree
+                    icon = "mg-worktree-symbolic";
                 }
                 note = AheadBehind(ref);
                 if (ref.commit < 0) color = iconColor = dim;
+            }
+            break;
+        case Kind::Worktree:
+            if (d && it.index >= 0 && it.index < (int)d->worktrees.size()) {
+                const Worktree& w = d->worktrees[(size_t)it.index];
+                icon = w.current ? "object-select-symbolic" : w.prunable ? "dialog-warning-symbolic" : w.locked ? "mg-lock-symbolic" : "mg-worktree-symbolic";
+                if (w.current) {
+                    iconColor = Pal().accentText;
+                    font = Font().medium;
+                }
+                if (w.prunable) {
+                    color = iconColor = dim;
+                    noteColor = Pal().error;
+                }
+                note = U8(WorktreeNote(w));
             }
             break;
         case Kind::Tag: icon = "mg-tag-symbolic"; break;
@@ -383,8 +410,9 @@ void SidebarView::Draw(GtkSnapshot* s, float w, float h) {
         x += 26;
         float right = w - 16;
         if (!note.empty()) {
-            const float nw = draw::TextWidth(widget, note, Font().small);
-            draw::Text(s, widget, note, Font().small, dim, right - nw, y, nw + 2, r.h);
+            float nw = draw::TextWidth(widget, note, Font().small);
+            if (it.kind == Kind::Worktree) nw = std::min(nw, (right - x) * 0.45f);  // a long branch name leaves room for the folder's
+            draw::Text(s, widget, note, Font().small, noteColor, right - nw, y, nw + 2, r.h);
             right -= nw + 8;
         }
         draw::Text(s, widget, it.title, font, color, x, y, right - x, r.h);
@@ -403,6 +431,7 @@ static void OnPressed(GtkGestureClick* g, int n, double x, double y, gpointer da
         Menu m;
         if (it.kind == Kind::Branch || it.kind == Kind::Tag) v->owner->FillRefMenu(m, it.index);
         else if (it.kind == Kind::Stash) v->owner->FillStashMenu(m, it.index);
+        else if (it.kind == Kind::Worktree) v->owner->FillWorktreeMenu(m, it.index);
         m.PopupAt(v->widget, x, y);
         return;
     }
@@ -434,6 +463,13 @@ static void OnPressed(GtkGestureClick* g, int n, double x, double y, gpointer da
         }
         v->Activate(it);
         return;
+    case Kind::Worktree:
+        if (n == 2) {  // double-click: open it
+            v->owner->OpenWorktree(it.index);
+            return;
+        }
+        v->Activate(it);
+        return;
     default: v->Activate(it); return;
     }
 }
@@ -461,8 +497,16 @@ static gboolean OnTooltip(GtkWidget*, int x, int y, gboolean keyboard, GtkToolti
         gtk_tooltip_set_tip_area(tip, &area);
         return TRUE;
     }
-    if (k != Kind::Branch && k != Kind::Tag && k != Kind::Stash && k != Kind::Submodule) return FALSE;
-    gtk_tooltip_set_text(tip, r.item->title.c_str());
+    if (k != Kind::Branch && k != Kind::Tag && k != Kind::Stash && k != Kind::Submodule && k != Kind::Worktree) return FALSE;
+    std::string text = r.item->title;
+    RepoSession* s = v->owner->session();
+    const RepoData* d = s ? s->data.get() : nullptr;
+    const int i = r.item->index;
+    if (k == Kind::Worktree && d && i >= 0 && i < (int)d->worktrees.size()) text = U8(WorktreeTip(d->worktrees[(size_t)i]));
+    if (k == Kind::Branch && d && i >= 0 && i < (int)d->refs.size())  // checked out in another worktree
+        if (const int32_t wt = d->refs[(size_t)i].worktree; wt >= 0 && wt < (int32_t)d->worktrees.size())
+            text += "\nChecked out in " + U8(d->worktrees[(size_t)wt].path);
+    gtk_tooltip_set_text(tip, text.c_str());
     const GdkRectangle area = { 0, (int)(r.y - v->ScrollY()), (int)v->Width(), (int)r.h };
     gtk_tooltip_set_tip_area(tip, &area);
     return TRUE;

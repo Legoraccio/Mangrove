@@ -50,7 +50,25 @@ struct Ref {
     std::wstring upstream;  // origin/feature/x
     int ahead = 0, behind = 0;
     bool gone = false;
+    int32_t worktree = -1;  // a local branch checked out in another working tree: its index in RepoData::worktrees
 };
+
+// A working tree of the repository (git worktree): the main one, where the repository is, then the linked ones.
+struct Worktree {
+    std::wstring path;        // native separators
+    std::wstring branch;      // the branch checked out there (short name); empty when detached or bare
+    Oid head;                 // zero when its branch has no commits yet, or when bare
+    int32_t commit = -1;      // display index of head, -1 when it isn't loaded
+    bool main = false;        // the main working tree (git lists it first)
+    bool current = false;     // the one the repository was loaded from
+    bool bare = false, detached = false;
+    bool locked = false;      // git keeps it, even when its folder can't be found (a removable disk)
+    bool prunable = false;    // its folder is gone: git worktree prune forgets it
+    std::wstring lockReason;  // why it was locked, when git was told
+    std::wstring Name() const;  // the folder's name
+};
+// The entries of `git worktree list --porcelain`, in its order (the main working tree first).
+std::vector<Worktree> ParseWorktrees(std::string_view porcelain);
 
 // A branch or tag shown in the Branch / tag column (local + remote at the same commit are merged).
 struct Label {
@@ -190,6 +208,7 @@ struct RepoData {
     std::vector<StashEntry> stashes;
     std::vector<std::wstring> submodules;
     std::vector<std::wstring> remotes;
+    std::vector<Worktree> worktrees;  // the main working tree first; a single entry when there are no others
     std::unordered_map<int32_t, std::vector<Label>> labels;
 
     int32_t headCommit = -1;
@@ -205,6 +224,7 @@ struct RepoData {
 };
 
 int FindRef(const RepoData& d, RefKind kind, const std::wstring& name);  // index in d.refs, -1 when there is none
+int32_t FindCommit(const RepoData& d, const Oid& id);                   // display index, -1 when not loaded
 
 // headOnly: only the commits reachable from HEAD (plus stashes), instead of every branch and tag.
 std::shared_ptr<RepoData> LoadRepository(const std::wstring& path, const std::wstring& safeDir, bool headOnly = false);

@@ -78,10 +78,10 @@ std::wstring RepoTab::Subtitle() const {
         if (!s->opProgress.empty()) sub += L"  " + s->opProgress;
         return sub;
     }
-    return s->data ? HistorySubtitle(*s->data) : L"";
+    return s->data ? HistorySubtitle(*s->data, s->fetchedAt) : L"";
 }
 
-bool RepoTab::Busy() const { return sess && (sess->opBusy || sess->loading); }
+bool RepoTab::Busy() const { return sess && (sess->opBusy || sess->loading || sess->autoFetching); }
 
 GtkWidget* RepoTab::Toplevel() const { return root; }
 
@@ -322,8 +322,32 @@ void RepoTab::SessionEvent_(SessionEvent e) {
         });
         break;
     }
+    case SessionEvent::WorktreeHasChanges: {
+        std::weak_ptr<RepoSession> wk = sess;
+        const std::wstring path = s->worktreeAsked;
+        RunPrompt(Toplevel(), WorktreeChangesPrompt(path), [wk, path](int b) {
+            std::shared_ptr<RepoSession> session = wk.lock();
+            if (session && b == 0) session->RemoveWorktree(path, true);
+        });
+        break;
+    }
+    case SessionEvent::OpenWorktree:
+        if (!s->openWorktree.empty()) {
+            const std::wstring path = s->openWorktree;
+            s->openWorktree.clear();
+            Later([path, a = std::weak_ptr<bool>(alive), tabRoot = root] {  // not while the session is still reporting
+                OpenRepository(path, a.lock() ? GTK_WIDGET(gtk_widget_get_root(tabRoot)) : nullptr);
+            });
+        }
+        break;
     }
     Changed();
+}
+
+void RepoTab::WindowActivated() {
+    if (!sess || sess->IsStart()) return;
+    sess->CheckForChanges();
+    sess->AutoFetch();  // when the last fetch is more than 5 minutes old
 }
 
 // The history, the diff, or a message while there is nothing to show.
@@ -748,6 +772,8 @@ void RepoTab::FillCommitMenu(Menu& m, int32_t c) {
     m.Add("New Branch Here\u2026", safe([](RepoTab* t, int commit) { t->NewBranchAt(commit); }, c), !busy);
     m.Add("New Tag Here\u2026", safe([](RepoTab* t, int commit) { t->NewTagAt(commit); }, c), !busy && !stash);
     m.Add("Check Out This Commit (Detached HEAD)", safe([](RepoTab* t, int commit) { t->sess->CheckoutCommit(commit); }, c), !busy && !stash);
+    m.Add("Check Out in New Worktree (Detached HEAD)…", safe([](RepoTab* t, int commit) { t->NewWorktree(-1, commit); }, c),
+          s->CanAddWorktree(-1, c).empty());
     m.Add("Revert This Commit\u2026", safe([](RepoTab* t, int commit) { t->RevertCommit(commit); }, c), !busy && !stash && !d.unborn);
     AddPushTags(m, c, -1);
     m.Section();
@@ -775,9 +801,18 @@ void RepoTab::FillRefMenu(Menu& m, int ri) {
     } else if (r.kind == RefKind::Tag) {
         checkout = "Check Out (Detached HEAD)";
     }
-    m.Add(checkout, [this, a, ri] {
-        if (a.lock()) CheckoutRef(ri);
-    }, !busy && !r.head);
+    if (const int wt = s->WorktreeOfRef(ri); wt >= 0) {  // checked out in another worktree: that one opens
+        m.Add("Open Worktree " + U8(d.worktrees[(size_t)wt].Name()), [this, a, ri] {
+            if (a.lock()) CheckoutRef(ri);
+        }, !d.worktrees[(size_t)wt].prunable);
+    } else {
+        m.Add(checkout, [this, a, ri] {
+            if (a.lock()) CheckoutRef(ri);
+        }, !busy && !r.head);
+    }
+    m.Add(r.kind == RefKind::Tag ? "Check Out in New Worktree (Detached HEAD)…" : "Check Out in New Worktree…", [this, a, ri] {
+        if (a.lock()) NewWorktree(ri, -1);
+    }, s->CanAddWorktree(ri, -1).empty());
     const int32_t at = r.commit;
     m.Add("New Branch Here\u2026", [this, a, at] {
         if (a.lock()) NewBranchAt(at);
@@ -816,6 +851,109 @@ void RepoTab::FillStashMenu(Menu& m, int index) {
     m.Add("Delete Stash\u2026", [this, a, index] {
         if (a.lock()) DropStash(index);
     }, !busy);
+}
+
+// ---- worktrees
+
+void RepoTab::FillWorktreeMenu(Menu& m, int index) {
+    RepoSession* s = sess.get();
+    if (!s || !s->data || index < 0 || index >= (int)s->data->worktrees.size()) return;
+    const Worktree w = s->data->worktrees[(size_t)index];
+    const bool there = !w.prunable && DirExists(w.path);
+    std::weak_ptr<bool> a = alive;
+    m.Add("Open", [this, a, index] {
+        if (a.lock()) OpenWorktree(index);
+    }, !w.current && !w.bare && there);
+    m.Add("Show in Files", [this, a, path = w.path] {
+        if (a.lock()) OpenFolder(root, path);
+    }, there);
+    m.Add("Open in Terminal", [this, a, path = w.path] {
+        if (a.lock() && !OpenTerminal(path))
+            Notify(L"No terminal found", L"Install a terminal (GNOME Console, Ptyxis, Konsole, xterm\u2026) or xdg-terminal-exec.", true);
+    }, there && !w.bare);
+    m.Add("Copy Path", [this, a, path = U8(w.path)] {
+        if (a.lock()) Copy(path);
+    });
+    if (w.main) return;
+    m.Section();
+    m.Add(w.locked ? "Unlock" : "Lock", [this, a, path = w.path, lock = !w.locked] {
+        if (a.lock() && sess) sess->LockWorktree(path, lock);
+    }, !s->opBusy);
+    m.Add("Remove Worktree\u2026", [this, a, path = w.path] {
+        if (a.lock()) RemoveWorktree(path);
+    }, s->CanRemoveWorktree(index).empty());
+}
+
+void RepoTab::OpenWorktree(int index) {
+    RepoSession* s = sess.get();
+    if (!s || !s->data || index < 0 || index >= (int)s->data->worktrees.size()) return;
+    const Worktree& w = s->data->worktrees[(size_t)index];
+    if (w.current || w.bare) return;
+    if (w.prunable || !DirExists(w.path)) {
+        Notify(L"The worktree " + w.Name() + L" is missing", L"Its folder, " + w.path + L", is gone. Remove the worktree to forget it.", true);
+        return;
+    }
+    OpenRepository(w.path, GTK_WIDGET(gtk_widget_get_root(root)));
+}
+
+void RepoTab::RemoveWorktree(const std::wstring& path) {
+    RepoSession* s = sess.get();
+    if (!s || !s->data) return;
+    const int index = s->WorktreeOf(path);
+    if (index < 0) return;
+    if (const std::wstring why = s->CanRemoveWorktree(index); !why.empty()) {
+        Notify(L"Can't remove the worktree", why, true);
+        return;
+    }
+    std::weak_ptr<RepoSession> wk = sess;
+    RunPrompt(Toplevel(), RemoveWorktreePrompt(*s, index), [wk, path](int b) {
+        std::shared_ptr<RepoSession> session = wk.lock();
+        if (!session || b != 0) return;
+        CloseRepository(path);  // a tab showing it goes first
+        session->RemoveWorktree(path, false);
+    });
+}
+
+// A folder dialog: the worktree's own folder is made in the one chosen.
+void RepoTab::NewWorktree(int ref, int32_t commit) {
+    RepoSession* s = sess.get();
+    if (!s || !s->data) return;
+    if (const std::wstring why = s->CanAddWorktree(ref, commit); !why.empty()) {
+        Notify(L"Can't create the worktree", why, true);
+        return;
+    }
+    struct Job {
+        std::weak_ptr<RepoSession> session;
+        std::weak_ptr<bool> alive;
+        RepoTab* tab;
+        WorktreeFor what;  // by name: the data may be read again meanwhile
+    };
+    Job* job = new Job{ sess, alive, this, s->WorktreeTarget(ref, commit) };
+    GtkFileDialog* d = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(d, U8(WorktreeFolderHelp(*s, ref, commit)).c_str());
+    gtk_file_dialog_set_accept_label(d, "Create Worktree");
+    if (GFile* at = g_file_new_for_path(U8(s->WorktreeParent()).c_str())) {
+        gtk_file_dialog_set_initial_folder(d, at);
+        g_object_unref(at);
+    }
+    GtkRoot* win = gtk_widget_get_root(root);
+    gtk_file_dialog_select_folder(
+        d, win ? GTK_WINDOW(win) : nullptr, nullptr,
+        [](GObject* src, GAsyncResult* res, gpointer data) {
+            std::unique_ptr<Job> job(static_cast<Job*>(data));
+            GFile* f = gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(src), res, nullptr);
+            if (!f) return;
+            char* p = g_file_get_path(f);
+            g_object_unref(f);
+            std::shared_ptr<RepoSession> session = job->session.lock();
+            if (p && session) {
+                const std::wstring err = session->AddWorktree(Widen(p), job->what);
+                if (!err.empty() && job->alive.lock()) job->tab->Notify(L"Couldn't create the worktree", err, true);
+            }
+            g_free(p);
+        },
+        job);
+    g_object_unref(d);
 }
 
 // ---------------------------------------------------------------- the window
@@ -1306,7 +1444,14 @@ GtkWidget* NewMainWindow(GtkApplication* app) {
         if (!mw || mw->closing) return;  // its tabs go away with it: they stay saved
         UpdateWindow(GTK_WIDGET(data));
         SaveTabs();
+        if (RepoTab* t = Current(GTK_WIDGET(data)); t && gtk_window_is_active(GTK_WINDOW(data))) t->WindowActivated();
     }), window);
+    // Coming to the front: changes made elsewhere are read, and the remotes fetched when the last fetch is old.
+    g_signal_connect(window, "notify::is-active", G_CALLBACK(+[](GObject* o, GParamSpec*, gpointer) {
+        MainWin* mw = Win(GTK_WIDGET(o));
+        if (!mw || mw->closing || !gtk_window_is_active(GTK_WINDOW(o))) return;
+        if (RepoTab* t = Current(GTK_WIDGET(o))) t->WindowActivated();
+    }), nullptr);
     g_signal_connect(w->tabs, "page-attached", G_CALLBACK(+[](AdwTabView*, AdwTabPage*, int, gpointer data) { UpdateWindow(GTK_WIDGET(data)); }), window);
     g_signal_connect(w->tabs, "notify::n-pages", G_CALLBACK(+[](GObject* o, GParamSpec*, gpointer data) {
         MainWin* mw = Win(GTK_WIDGET(data));
@@ -1396,6 +1541,18 @@ void OpenRepository(const std::wstring& rawPath, GtkWidget* window) {
         AddTab(window, path, true);
     }
     gtk_window_present(GTK_WINDOW(window));
+}
+
+void CloseRepository(const std::wstring& path) {
+    for (GtkWidget* win : MainWindows()) {
+        MainWin* w = Win(win);
+        for (int i = adw_tab_view_get_n_pages(w->tabs) - 1; i >= 0; --i) {
+            AdwTabPage* page = adw_tab_view_get_nth_page(w->tabs, i);
+            RepoTab* t = TabOf(adw_tab_page_get_child(page));
+            RepoSession* s = t ? t->session() : nullptr;
+            if (s && (SamePath(s->path, path) || (s->data && SamePath(s->data->root, path)))) adw_tab_view_close_page(w->tabs, page);
+        }
+    }
 }
 
 void ChooseRepository(GtkWidget* window) {

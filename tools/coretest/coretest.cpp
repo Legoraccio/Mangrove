@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 
 static int g_checks = 0, g_failed = 0;
 
@@ -534,6 +535,229 @@ static void TestSession(const std::filesystem::path& dir) {
     Pump([&] { return NowMs() > until; });  // what is still posted finds the session gone
 }
 
+// ---------------------------------------------------------------- working trees
+
+static void PostToTest() {
+    SetMainDispatcher([](std::function<void()> fn) {
+        std::lock_guard<std::mutex> lk(g_postedMutex);
+        g_posted.push_back(std::move(fn));
+    });
+}
+
+static bool Saw(const std::vector<SessionEvent>& events, SessionEvent e) { return std::find(events.begin(), events.end(), e) != events.end(); }
+
+// Rewrites a file in place (git may be reading it: a replace could be refused on Windows).
+static void Overwrite(const std::wstring& path, const std::string& text) {
+    for (int k = 0; k < 50; ++k) {
+        std::ofstream f(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+        if (f && f.write(text.data(), (std::streamsize)text.size())) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+// Listing them (linked, locked, gone), a branch checked out in another one, removing one with changes (asked again),
+// forgetting one whose folder is gone, locking, new ones for a remote branch and for a commit, and a session of a
+// linked one.
+static void TestWorktrees(const std::filesystem::path& dir) {
+    PostToTest();
+    const std::wstring base = (dir / L"wt").wstring(), origin = PathJoin(base, L"origin.git"), root = PathJoin(base, L"repo");
+    for (const std::wstring& p : { origin, root }) std::filesystem::create_directories(p);
+    if (!Git(origin, L"init -q --bare") || !Git(root, L"init -q -b main")) return;
+    Put(root, L"a.txt", "a\n");
+    Git(root, L"add -A");
+    Git(root, L"commit -qm \"First\"");
+    Git(root, L"remote add origin " + QuoteArg(origin));
+    Git(root, L"push -q -u origin main");
+    Git(root, L"push -q origin main:refs/heads/from-origin");  // a branch only on the remote
+    Git(root, L"fetch -q origin");
+    Git(root, L"branch feature");
+    Git(root, L"branch kept");
+    const std::wstring gonePath = PathJoin(base, L"gone"), lockedPath = PathJoin(base, L"locked");
+    Git(root, L"worktree add -q " + QuoteArg(PathJoin(base, L"repo-feature")) + L" feature");
+    Git(root, L"worktree add -q " + QuoteArg(lockedPath) + L" kept");
+    Git(root, L"worktree lock --reason \"on a USB disk\" " + QuoteArg(lockedPath));
+    Git(root, L"worktree add -q --detach " + QuoteArg(gonePath) + L" HEAD");
+    std::error_code ec;
+    std::filesystem::remove_all(gonePath, ec);
+
+    // what git lists (its paths can be spelled otherwise than ours: the folders are compared by name)
+    const std::shared_ptr<RepoData> d = LoadRepository(root, L"");
+    CHECK(d && d->error.empty() && d->worktrees.size() == 4);
+    if (!d || d->worktrees.size() != 4) return;
+    auto in = [](const RepoData& data, const wchar_t* name) {
+        for (size_t i = 0; i < data.worktrees.size(); ++i)
+            if (data.worktrees[i].Name() == name) return (int)i;
+        return -1;
+    };
+    const Worktree& main = d->worktrees[0];
+    CHECK(main.main && main.current && main.branch == L"main" && main.commit == d->headCommit && WorktreeNote(main) == L"main");
+    const int fw = in(*d, L"repo-feature"), lw = in(*d, L"locked"), gw = in(*d, L"gone");
+    CHECK(fw > 0 && lw > 0 && gw > 0);
+    if (fw < 0 || lw < 0 || gw < 0) return;
+    const Worktree &fwt = d->worktrees[(size_t)fw], &lwt = d->worktrees[(size_t)lw], &gwt = d->worktrees[(size_t)gw];
+    CHECK(!fwt.current && fwt.branch == L"feature" && fwt.commit >= 0 && WorktreeNote(fwt) == L"feature");
+    CHECK(lwt.locked && lwt.lockReason == L"on a USB disk" && WorktreeNote(lwt) == L"kept · locked");
+    CHECK(gwt.prunable && gwt.detached && WorktreeNote(gwt) == L"missing" && WorktreeTip(gwt).find(L"gone") != std::wstring::npos);
+    const int featureRef = FindRef(*d, RefKind::Local, L"feature"), mainRef = FindRef(*d, RefKind::Local, L"main");
+    CHECK(featureRef >= 0 && d->refs[(size_t)featureRef].worktree == fw && mainRef >= 0 && d->refs[(size_t)mainRef].worktree < 0);
+    if (auto it = d->labels.find(d->headCommit); it != d->labels.end())
+        for (const Label& L : it->second)
+            if (L.ref == featureRef) CHECK(RefNote(*d, L).rfind(L"checked out in repo-feature", 0) == 0);
+
+    auto s = std::make_shared<RepoSession>();
+    s->path = root;
+    std::vector<SessionEvent> events;
+    s->onEvent = [&](SessionEvent e) { events.push_back(e); };
+    auto idle = [&] { return !s->loading && !s->opBusy && s->opQueue.empty() && !s->autoFetching; };
+    s->StartLoad(false);
+    CHECK(Pump(idle) && s->data);
+    if (!s->data) return;
+    auto wt = [&](const wchar_t* name) { return in(*s->data, name); };
+
+    // a branch checked out in another worktree opens that one
+    const int feature = FindRef(*s->data, RefKind::Local, L"feature");
+    CHECK(s->WorktreeOfRef(feature) == wt(L"repo-feature"));
+    events.clear();
+    s->CheckoutRef(feature);
+    CHECK(!s->opBusy && Saw(events, SessionEvent::OpenWorktree) && BaseName(s->openWorktree) == L"repo-feature");
+    std::wstring tip;
+    CHECK(s->CanCheckout(s->data->refs[(size_t)feature].commit, &tip) && !tip.empty());
+    const std::vector<DeleteChoice> deletes = DeleteChoices(*s, feature);  // git keeps a branch checked out elsewhere
+    CHECK(!deletes.empty() && !deletes[0].enabled);
+    s->DeleteBranch(L"feature", L"");
+    CHECK(!s->opBusy && s->notice.error && FindRef(*s->data, RefKind::Local, L"feature") >= 0);
+    CHECK(!s->CanRemoveWorktree(0).empty() && !s->CanRemoveWorktree(wt(L"locked")).empty() && s->CanRemoveWorktree(wt(L"repo-feature")).empty());
+    CHECK(!s->CanAddWorktree(feature, -1).empty() && !s->CanAddWorktree(FindRef(*s->data, RefKind::Local, L"main"), -1).empty());
+    CHECK(RemoveWorktreePrompt(*s, wt(L"repo-feature")).message.find(L"feature stays") != std::wstring::npos);
+    CHECK(RemoveWorktreePrompt(*s, wt(L"gone")).message.find(L"gone already") != std::wstring::npos);
+
+    // changes in it: git keeps it, the app asks again, and it goes with them
+    const std::wstring featurePath = s->data->worktrees[(size_t)wt(L"repo-feature")].path;
+    Put(featurePath, L"new.txt", "new\n");
+    events.clear();
+    s->RemoveWorktree(featurePath, false);
+    CHECK(Pump(idle) && DirExists(featurePath) && Saw(events, SessionEvent::WorktreeHasChanges) && SamePath(s->worktreeAsked, featurePath));
+    CHECK(WorktreeChangesPrompt(featurePath).danger == 0);
+    s->RemoveWorktree(featurePath, true);
+    CHECK(Pump(idle) && !DirExists(featurePath) && !s->notice.error && s->notice.message.find(L"feature stays") != std::wstring::npos);
+    CHECK(wt(L"repo-feature") < 0 && FindRef(*s->data, RefKind::Local, L"feature") >= 0);
+    CHECK(s->data->refs[(size_t)FindRef(*s->data, RefKind::Local, L"feature")].worktree < 0);
+
+    // one whose folder is gone is forgotten; a locked one stays until unlocked
+    s->RemoveWorktree(s->data->worktrees[(size_t)wt(L"gone")].path, false);
+    CHECK(Pump(idle) && wt(L"gone") < 0 && !s->notice.error);
+    const std::wstring locked = s->data->worktrees[(size_t)wt(L"locked")].path;
+    s->RemoveWorktree(locked, false);
+    CHECK(!s->opBusy && s->notice.error && wt(L"locked") > 0);
+    s->LockWorktree(locked, false);
+    CHECK(Pump(idle) && wt(L"locked") > 0 && !s->data->worktrees[(size_t)wt(L"locked")].locked);
+    s->LockWorktree(locked, true);
+    CHECK(Pump(idle) && wt(L"locked") > 0 && s->data->worktrees[(size_t)wt(L"locked")].locked);
+
+    // new ones: a branch only on the remote gets its local branch there, a commit is detached
+    const int fromOrigin = FindRef(*s->data, RefKind::Remote, L"origin/from-origin");
+    CHECK(fromOrigin >= 0 && s->CanAddWorktree(fromOrigin, -1).empty());
+    CHECK(s->NewWorktreeName(fromOrigin, -1) == L"repo-from-origin" && WorktreeFolderHelp(*s, fromOrigin, -1).find(L"repo-from-origin") != std::wstring::npos);
+    CHECK(SamePath(s->WorktreeParent(), NormalizePath(base)) || BaseName(s->WorktreeParent()) == L"wt");
+    events.clear();
+    const WorktreeFor target = s->WorktreeTarget(fromOrigin, -1);
+    Git(root, L"branch aaa");  // while the folder is chosen, the refs are read again, in another order: found by name
+    s->StartLoad(true);
+    CHECK(Pump(idle) && s->AddWorktree(base, target).empty());
+    CHECK(Pump(idle) && !s->notice.error && wt(L"repo-from-origin") > 0);
+    CHECK(Saw(events, SessionEvent::OpenWorktree) && s->openWorktree == PathJoin(base, L"repo-from-origin"));
+    const int fromLocal = FindRef(*s->data, RefKind::Local, L"from-origin");
+    CHECK(fromLocal >= 0 && s->data->refs[(size_t)fromLocal].upstream == L"origin/from-origin" &&
+          s->data->refs[(size_t)fromLocal].worktree == wt(L"repo-from-origin"));
+    // that folder is taken now (the refs were read again: the remote branch has another index)
+    CHECK(s->NewWorktreeFolder(base, FindRef(*s->data, RefKind::Remote, L"origin/from-origin"), -1) == PathJoin(base, L"repo-from-origin-2"));
+    const std::wstring sha = s->data->commits[(size_t)s->data->headCommit].id.Hex(7);
+    CHECK(s->AddWorktree(base, s->WorktreeTarget(-1, s->data->headCommit)).empty() && Pump(idle));
+    CHECK(!s->AddWorktree(base, WorktreeFor{ RefKind::Local, L"no-such-branch", {} }).empty());
+    CHECK(wt((L"repo-" + sha).c_str()) > 0 && s->data->worktrees[(size_t)wt((L"repo-" + sha).c_str())].detached);
+
+    // a session of a linked one: it is the current one, and main is checked out elsewhere
+    auto linked = std::make_shared<RepoSession>();
+    linked->path = PathJoin(base, L"repo-from-origin");
+    linked->StartLoad(false);
+    CHECK(Pump([&] { return !linked->loading; }) && linked->data);
+    if (linked->data) {
+        const RepoData& ld = *linked->data;
+        int current = -1;
+        for (size_t i = 0; i < ld.worktrees.size(); ++i)
+            if (ld.worktrees[i].current) current = (int)i;
+        CHECK(current > 0 && ld.worktrees[(size_t)current].Name() == L"repo-from-origin" && !ld.worktrees[0].current);
+        const int lm = FindRef(ld, RefKind::Local, L"main");
+        CHECK(lm >= 0 && ld.refs[(size_t)lm].worktree == 0 && !ld.refs[(size_t)lm].head);
+        CHECK(!linked->CanRemoveWorktree(current).empty() && HeadRef(ld) && HeadRef(ld)->name == L"from-origin");
+    }
+    linked.reset();
+    s.reset();
+    const double until = NowMs() + 500;
+    Pump([&] { return NowMs() > until; });
+}
+
+// ---------------------------------------------------------------- a refresh that fails, fetching by itself
+
+static void TestRefreshAndAutoFetch(const std::filesystem::path& dir) {
+    PostToTest();
+    const std::wstring base = (dir / L"af").wstring(), origin = PathJoin(base, L"origin.git"), root = PathJoin(base, L"repo"),
+                       other = PathJoin(base, L"other");
+    for (const std::wstring& p : { origin, root }) std::filesystem::create_directories(p);
+    if (!Git(origin, L"init -q --bare") || !Git(root, L"init -q -b main")) return;
+    Put(root, L"a.txt", "a\n");
+    Git(root, L"add -A");
+    Git(root, L"commit -qm \"First\"");
+    Git(root, L"remote add origin " + QuoteArg(origin));
+    Git(root, L"push -q -u origin main");
+    Git(base, L"clone -q " + QuoteArg(origin) + L" " + QuoteArg(other));  // someone else pushes a branch
+    Git(other, L"push -q origin refs/remotes/origin/main:refs/heads/news");
+
+    auto s = std::make_shared<RepoSession>();
+    s->path = root;
+    std::vector<SessionEvent> events;
+    s->onEvent = [&](SessionEvent e) { events.push_back(e); };
+    auto idle = [&] { return !s->loading && !s->opBusy && s->opQueue.empty() && !s->autoFetching; };
+    // the window came to the front before the repository was read: it fetches once it is (never fetched before)
+    s->AutoFetch();
+    s->StartLoad(false);
+    CHECK(Pump(idle) && s->data);
+    if (!s->data) return;
+    CHECK(FindRef(*s->data, RefKind::Remote, L"origin/news") >= 0 && s->fetchedAt > 0);  // fetched, and reloaded as refs moved
+    CHECK(HistorySubtitle(*s->data, s->fetchedAt).find(L"fetched") != std::wstring::npos);
+    events.clear();
+    s->AutoFetch();  // fetched a moment ago: not again
+    CHECK(!s->autoFetching && events.empty());
+
+    // a refresh that fails for a moment is tried again unseen; one that keeps failing keeps what is shown
+    const std::wstring head = PathJoin(root, L".git/HEAD");
+    std::string saved;
+    CHECK(ReadWholeFile(head, saved) && !saved.empty());
+    Overwrite(head, "not a ref\n");
+    events.clear();
+    s->StartLoad(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    Overwrite(head, saved);
+    CHECK(Pump(idle) && s->data && s->error.empty() && Saw(events, SessionEvent::Loaded) && !Saw(events, SessionEvent::Notice));
+    Overwrite(head, "not a ref\n");
+    events.clear();
+    s->StartLoad(true);
+    CHECK(Pump(idle) && s->data && s->error.empty() && !Saw(events, SessionEvent::Loaded));
+    CHECK(Saw(events, SessionEvent::Notice) && s->notice.error && s->notice.title.rfind(L"Couldn't refresh", 0) == 0);
+    Overwrite(head, saved);
+    s->StartLoad(true);
+    CHECK(Pump(idle) && s->data && s->error.empty());
+    // the first load of a folder git can't read says so
+    auto none = std::make_shared<RepoSession>();
+    none->path = base;
+    none->StartLoad(false);
+    CHECK(Pump([&] { return !none->loading; }) && !none->data && !none->error.empty());
+    none.reset();
+    s.reset();
+    const double until = NowMs() + 500;
+    Pump([&] { return NowMs() > until; });
+}
+
 // ---------------------------------------------------------------- cloning
 
 static void TestClone(const std::filesystem::path& dir) {
@@ -611,6 +835,8 @@ static int Run() {
     TestAccounts(dir);
     TestRepository(dir);
     TestSession(dir);
+    TestWorktrees(dir);
+    TestRefreshAndAutoFetch(dir);
     TestClone(dir);
     std::filesystem::remove_all(dir, ec);
     std::printf("coretest: %d checks, %d failed\n", g_checks, g_failed);

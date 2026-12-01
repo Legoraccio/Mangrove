@@ -200,6 +200,8 @@ bool FileExists(const std::wstring& p) {
     return stat(P(p).c_str(), &st) == 0;
 }
 
+bool SamePath(const std::wstring& a, const std::wstring& b) { return a == b; }
+
 bool StatFile(const std::wstring& path, int64_t* mtime, uint64_t* stamp) {
     struct stat st;
     if (stat(P(path).c_str(), &st) != 0) return false;

@@ -1,9 +1,11 @@
 // The sidebar: a source list with the two pages (uncommitted changes, history), then the branches, the
-// remotes, the tags, the stashes and the submodules. Picking an item selects its commit in the history.
+// worktrees, the remotes, the tags, the stashes and the submodules. Picking an item selects its commit in the history.
 
 #import "MacUI.h"
 
-typedef NS_ENUM(NSInteger, MGSideKind) { MGSideGroup, MGSidePage, MGSideFolder, MGSideRemote, MGSideBranch, MGSideTag, MGSideStash, MGSideSubmodule };
+typedef NS_ENUM(NSInteger, MGSideKind) {
+    MGSideGroup, MGSidePage, MGSideFolder, MGSideRemote, MGSideBranch, MGSideTag, MGSideStash, MGSideSubmodule, MGSideWorktree
+};
 
 @interface MGSideItem : NSObject
 @property(nonatomic) MGSideKind kind;
@@ -150,6 +152,13 @@ static NSString* AheadBehind(const Ref& r) {
         MGSideItem* branches = Item(MGSideGroup, @"Branches", @"branches", -1);
         AddTree(branches, LocalBranchTree(d), MGSideBranch);
         [roots addObject:branches];
+        if (d.worktrees.size() > 1) {  // only when there are others than the main one
+            MGSideItem* group = Item(MGSideGroup, @"Worktrees", @"worktrees", -1);
+            for (size_t i = 0; i < d.worktrees.size(); ++i)
+                [group.children addObject:Item(MGSideWorktree, NS(d.worktrees[i].Name()), [@"worktree/" stringByAppendingString:NS(d.worktrees[i].path)],
+                                               (NSInteger)i)];
+            [roots addObject:group];
+        }
         if (!d.remotes.empty()) {
             MGSideItem* remotes = Item(MGSideGroup, @"Remotes", @"remotes", -1);
             const TreeNode tree = RemoteTree(d);
@@ -273,6 +282,7 @@ static NSString* AheadBehind(const Ref& r) {
     if ((it.kind == MGSideBranch || it.kind == MGSideTag) && it.index >= 0 && it.index < (NSInteger)s->data->refs.size())
         return s->data->refs[(size_t)it.index].commit;
     if (it.kind == MGSideStash && it.index >= 0 && it.index < (NSInteger)s->data->stashes.size()) return s->data->stashes[(size_t)it.index].commit;
+    if (it.kind == MGSideWorktree && it.index >= 0 && it.index < (NSInteger)s->data->worktrees.size()) return s->data->worktrees[(size_t)it.index].commit;
     return -1;
 }
 
@@ -325,7 +335,8 @@ static NSString* AheadBehind(const Ref& r) {
     case MGSidePage: return s && s->data && (it.index == 1 || (s->graph && s->graph->hasWip));
     case MGSideBranch:
     case MGSideTag:
-    case MGSideStash: return [self commitOf:it] >= 0;
+    case MGSideStash:
+    case MGSideWorktree: return [self commitOf:it] >= 0;
     default: return NO;
     }
 }
@@ -383,6 +394,7 @@ static NSString* AheadBehind(const Ref& r) {
     const RepoData* d = s ? s->data.get() : nullptr;
     NSString* symbol = @"circle";
     NSString* note = @"";
+    NSString* tip = nil;
     NSFont* font = [NSFont systemFontOfSize:NSFont.systemFontSize];
     NSColor* color = NSColor.labelColor;
     switch (it.kind) {
@@ -399,10 +411,22 @@ static NSString* AheadBehind(const Ref& r) {
     case MGSideBranch:
         if (d && it.index >= 0 && it.index < (NSInteger)d->refs.size()) {
             const Ref& r = d->refs[(size_t)it.index];
-            symbol = r.head ? @"checkmark.circle.fill" : @"arrow.triangle.branch";
+            // checked out here, in another worktree, or nowhere
+            symbol = r.head ? @"checkmark.circle.fill" : r.worktree >= 0 ? @"folder" : @"arrow.triangle.branch";
             note = AheadBehind(r);
             if (r.head) font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
             if (r.commit < 0) color = NSColor.secondaryLabelColor;
+            if (r.worktree >= 0 && r.worktree < (int32_t)d->worktrees.size()) tip = [NSString stringWithFormat:@"%@\nChecked out in %@", it.title, NS(d->worktrees[(size_t)r.worktree].path)];
+        }
+        break;
+    case MGSideWorktree:
+        if (d && it.index >= 0 && it.index < (NSInteger)d->worktrees.size()) {
+            const Worktree& w = d->worktrees[(size_t)it.index];
+            symbol = w.current ? @"checkmark.circle.fill" : w.prunable ? @"exclamationmark.triangle" : w.locked ? @"lock" : @"folder";
+            note = NS(WorktreeNote(w));
+            if (w.current) font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
+            if (w.prunable) color = NSColor.secondaryLabelColor;
+            tip = NS(WorktreeTip(w));
         }
         break;
     case MGSideTag: symbol = @"tag"; break;
@@ -417,7 +441,7 @@ static NSString* AheadBehind(const Ref& r) {
     v.textField.stringValue = it.title;
     v.textField.font = font;
     v.textField.textColor = color;
-    v.textField.toolTip = it.kind == MGSideStash || it.kind == MGSideBranch || it.kind == MGSideTag ? it.title : nil;
+    v.textField.toolTip = tip ? tip : it.kind == MGSideStash || it.kind == MGSideBranch || it.kind == MGSideTag ? it.title : nil;
     v.note.stringValue = note;
 }
 
@@ -448,10 +472,11 @@ static NSString* AheadBehind(const Ref& r) {
     else [_expandedFolders removeObject:it.key];
 }
 
-// Double-click a branch or tag: check it out; a folder: open or close it.
+// Double-click a branch or tag: check it out; a worktree: open it; a folder: open or close it.
 - (void)doubleClicked:(id)sender {
     MGSideItem* it = [_outline itemAtRow:_outline.clickedRow];
     if (it.kind == MGSideBranch || it.kind == MGSideTag) [_owner checkoutRef:(int)it.index];
+    else if (it.kind == MGSideWorktree) [_owner openWorktree:(int)it.index];
     else if (it.kind == MGSideFolder || it.kind == MGSideRemote) {
         if ([_outline isItemExpanded:it]) [_outline.animator collapseItem:it];
         else [_outline.animator expandItem:it];
@@ -463,6 +488,7 @@ static NSString* AheadBehind(const Ref& r) {
     MGSideItem* it = [_outline itemAtRow:_outline.clickedRow];
     if (it.kind == MGSideBranch || it.kind == MGSideTag) [_owner fillRefMenu:menu ref:(int)it.index];
     else if (it.kind == MGSideStash) [_owner fillStashMenu:menu stash:(int)it.index];
+    else if (it.kind == MGSideWorktree) [_owner fillWorktreeMenu:menu worktree:(int)it.index];
 }
 
 @end

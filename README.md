@@ -60,6 +60,14 @@ branch that has one, push the tag to a remote; on a branch, delete it here, on i
 (the question says how many commits only that branch has). At startup the sidebar opens on the
 checked-out branch, and the sight next to *Branches* brings you back to it.
 
+**Worktrees.** When a repository has more than one working tree, the sidebar lists them: the one
+open, the others with their branch, the locked ones and those whose folder is gone. Double-click opens
+one in its own tab, and so does checking out a branch that another worktree holds. The context menu
+shows it in the file manager, opens a terminal there, copies its path, locks or unlocks it and
+removes it (confirmed, and asked again when it has uncommitted changes; one whose folder is gone is
+forgotten). On a branch, a tag or a commit, *Check out in a new worktree* makes one in the folder you
+choose, beside the repository by default, and opens it.
+
 **Commit.** The uncommitted changes are the first row of the history. Stage and unstage files or
 folders, discard changes (always confirmed; a submodule goes back to the commit recorded for it),
 write a summary with a 72-character counter and a
@@ -72,7 +80,8 @@ with recomputed line numbers, so a change lands where it belongs even when the s
 the file. Binary files, new and empty files, merge conflicts (combined diff) and "no newline at end
 of file" are handled; minified lines are cut around the change.
 
-**Git actions.** Fetch (all remotes, pruning deleted branches), pull (merge if possible,
+**Git actions.** Fetch (all remotes, pruning deleted branches; also by itself, quietly, when a
+window comes to the front and the last fetch is more than 5 minutes old), pull (merge if possible,
 fast-forward only, or rebase, with local changes set aside and put back), push (creating the upstream
 when there is none; when the remote is ahead, pull or force push with `--force-with-lease`), new
 branch and tag, push a tag, delete a branch, stash and pop, check out, revert. Each runs on its own
@@ -90,7 +99,8 @@ and push without being asked for a password or an SSH key. See [Accounts](#accou
 
 **And more.** Tabs, one per repository, reopened at launch (on macOS also when the last window was
 closed, and from the Dock icon). The view refreshes by itself when the
-repository changes on disk. Repositories owned by another user account can be trusted for Mangrove
+repository changes on disk; a refresh that fails (git busy elsewhere, the computer waking from sleep)
+is tried again, and keeps what is shown meanwhile. Repositories owned by another user account can be trusted for Mangrove
 only, without touching git's global configuration. If git is missing, Mangrove says how to install
 it.
 
@@ -289,7 +299,8 @@ The styles, the icons and the keyboard shortcuts window are compiled into the pr
   answers of the services' APIs) and real repositories created in the temporary folder: read with git
   (history, refs, graph, status, details, diffs, line counts), then worked on through a session (tags
   and pushing them, undo and redo, deleting branches here and on a remote, discarding a submodule and
-  a nested repository) and cloned. On Linux the credential store is tested with
+  a nested repository, worktrees made, locked and removed, a refresh that fails, fetching by itself)
+  and cloned. On Linux the credential store is tested with
   `MANGROVE_TEST_SECRETS=1`, in a session with an unlocked keyring (as CI does).
 - **`tools/patchtest`** (`run.ps1` / `run.sh`): partial patches. It stages, unstages and discards every
   hunk, every line and hundreds of random selections in a throwaway repository (files without a final

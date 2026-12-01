@@ -245,7 +245,10 @@ LRESULT App::Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ACTIVATE:
         windowActive = LOWORD(w) != WA_INACTIVE;
         if (windowActive)
-            if (auto t = ActivePtr()) t->CheckForChanges();
+            if (auto t = ActivePtr()) {
+                t->CheckForChanges();
+                t->AutoFetch();  // when the last fetch is more than 5 minutes old
+            }
         Invalidate();
         break;
     case WM_SIZE: {
@@ -448,6 +451,7 @@ bool App::IsTipZone(Hit id) const {
     case Hit::ToolButton: case Hit::MoreMenu: case Hit::DiffNav: case Hit::DiffClose: case Hit::DiffHunk: case Hit::DiffLineAction:
     case Hit::DetailSha: case Hit::DetailMore: case Hit::DetailMode: case Hit::DetailAction: case Hit::SearchClear:
     case Hit::SideLocate:
+    case Hit::SideItem:  // only the worktrees have one: their folder
         return true;
     case Hit::NavPage: case Hit::SideHeader: case Hit::SettingsButton:
         return navCompact;  // icons only: the tooltip names them
@@ -507,6 +511,7 @@ void App::ActivateTab(int i) {
     if (t && !t->IsStart()) {
         if (!t->data && !t->loading && t->error.empty()) t->StartLoad(false);
         else if (t->data) t->CheckForChanges();
+        if (windowActive) t->AutoFetch();  // a tab coming to the front is fetched as the window is
     }
     Invalidate();
 }
@@ -643,6 +648,20 @@ void App::BuildSide(RepoTab& t) {
     const TreeNode local = LocalBranchTree(d);
     if (header(0, L"Branches", local.count, L"L")) emit(local, 0, L"L", SideKind::Branch, 0);
 
+    // The working trees, when there are others than the main one: that one first, then the linked ones.
+    if (d.worktrees.size() > 1 && header(5, L"Worktrees", (int)d.worktrees.size(), L"W")) {
+        for (size_t i = 0; i < d.worktrees.size(); ++i) {
+            SideItem it;
+            it.kind = SideKind::Worktree;
+            it.section = 5;
+            it.index = (int32_t)i;
+            it.head = d.worktrees[i].current;
+            it.text = d.worktrees[i].Name();
+            it.sub = WorktreeNote(d.worktrees[i]);
+            push(std::move(it), 32, 32);
+        }
+    }
+
     const TreeNode tags = TagTree(d);
     if (header(3, L"Tags", tags.count, L"T")) emit(tags, 0, L"T", SideKind::Tag, 3);
 
@@ -737,6 +756,9 @@ void App::SideClick(RepoTab& t, int index) {
         break;
     case SideKind::Stash:
         if (it.index >= 0) SelectCommit(t, t.data->stashes[(size_t)it.index].commit);
+        break;
+    case SideKind::Worktree:  // the commit checked out there, when the history has it
+        if (it.index >= 0 && it.index < (int)t.data->worktrees.size()) SelectCommit(t, t.data->worktrees[(size_t)it.index].commit);
         break;
     default:
         break;
@@ -972,6 +994,7 @@ void App::OnMouseDown(float x, float y, bool dbl) {
             const SideItem* it = z.a >= 0 && z.a < (int)t->side.size() ? &t->side[(size_t)z.a] : nullptr;
             const bool ref = it && (it->kind == SideKind::Branch || it->kind == SideKind::Tag || it->kind == SideKind::Recent);
             if (dbl && ref && it->index >= 0) t->CheckoutRef(it->index);
+            else if (dbl && it && it->kind == SideKind::Worktree) OpenWorktree(*t, it->index);
             else SideClick(*t, z.a);
         }
         break;
@@ -1513,6 +1536,19 @@ void App::ShowSectionMenu(RepoTab& t, int section, const RectF& r) {
         AppendMenuW(m, MF_STRING | (commit < 0 ? MF_GRAYED : 0) | (checked ? MF_CHECKED : 0), 1000 + commits.size(), text.c_str());
         commits.push_back(commit);
     };
+    if (section == 5) {  // the worktrees: picking one opens it
+        for (size_t i = 0; i < d.worktrees.size() && i < 80; ++i) {
+            const Worktree& w = d.worktrees[i];
+            const std::wstring note = WorktreeNote(w), text = w.Name() + (note.empty() ? L"" : L"  " + note);
+            const bool can = !w.current && !w.prunable && !w.bare;
+            AppendMenuW(m, MF_STRING | (can ? 0 : MF_GRAYED) | (w.current ? MF_CHECKED : 0), 2000 + i, text.c_str());
+        }
+        const int cmd = Popup(hwnd, m, r.r(), r.y);
+        DestroyMenu(m);
+        if (cmd >= 2000 && cmd < 2000 + (int)d.worktrees.size()) OpenWorktree(t, cmd - 2000);
+        Invalidate();
+        return;
+    }
     if (section == 2) {
         for (const StashEntry& st : d.stashes) add(st.name + L"  " + st.message, st.commit, false);
     } else if (section == 4) {
@@ -1579,8 +1615,12 @@ void App::ShowBranchMenu(const RectF& r) {
     const UINT busy = t->opBusy ? MF_GRAYED : 0;
     int count = 0;
     for (size_t i = 0; i < d.refs.size() && count < 60; ++i) {
-        if (d.refs[i].kind != RefKind::Local) continue;
-        AppendMenuW(m, MF_STRING | busy | (d.refs[i].head ? MF_CHECKED : 0), 1000 + i, d.refs[i].name.c_str());
+        const Ref& r = d.refs[i];
+        if (r.kind != RefKind::Local) continue;
+        // one checked out in another worktree opens it: the worktree's name at the right says so
+        const bool elsewhere = r.worktree >= 0 && r.worktree < (int32_t)d.worktrees.size();
+        const std::wstring label = elsewhere ? r.name + L"\tin " + d.worktrees[(size_t)r.worktree].Name() : r.name;
+        AppendMenuW(m, MF_STRING | (elsewhere ? 0 : busy) | (r.head ? MF_CHECKED : 0), 1000 + i, label.c_str());
         ++count;
     }
     if (!count) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"No local branches");
@@ -1659,7 +1699,10 @@ void App::ShowRefMenu(RepoTab& t, int ri, float x, float y) {
     const Ref r = d.refs[(size_t)ri];  // copied: the data can be reloaded while the menu is open
     const UINT busy = t.opBusy ? MF_GRAYED : 0;
     HMENU m = CreatePopupMenu();
-    if (r.kind == RefKind::Remote) {
+    if (const int wt = t.WorktreeOfRef(ri); wt >= 0) {  // checked out in another worktree: that one opens
+        const std::wstring label = L"Open worktree " + d.worktrees[(size_t)wt].Name();
+        AppendMenuW(m, MF_STRING | (d.worktrees[(size_t)wt].prunable ? MF_GRAYED : 0), 1, label.c_str());
+    } else if (r.kind == RefKind::Remote) {
         bool hasLocal = false;
         for (const Ref& x2 : d.refs) hasLocal |= x2.kind == RefKind::Local && x2.name == r.branch;
         const std::wstring label = hasLocal ? L"Check out " + r.branch : L"Check out as new local branch '" + r.branch + L"'";
@@ -1669,6 +1712,8 @@ void App::ShowRefMenu(RepoTab& t, int ri, float x, float y) {
     } else {
         AppendMenuW(m, MF_STRING | busy | (r.head ? MF_GRAYED : 0), 1, L"Check out");
     }
+    AppendMenuW(m, MF_STRING | (t.CanAddWorktree(ri, -1).empty() ? 0 : MF_GRAYED), 5,
+                r.kind == RefKind::Tag ? L"Check out in a new worktree (detached HEAD)\u2026" : L"Check out in a new worktree\u2026");
     AppendMenuW(m, MF_STRING | busy | (r.commit < 0 ? MF_GRAYED : 0), 2, L"Create branch here\u2026");
     AppendMenuW(m, MF_STRING | busy | (r.commit < 0 ? MF_GRAYED : 0), 4, L"Create tag here\u2026");
     const std::vector<PushTagChoice> pushes = PushTagChoices(t, r.commit, ri);
@@ -1689,6 +1734,7 @@ void App::ShowRefMenu(RepoTab& t, int ri, float x, float y) {
         BeginBranchInput(t, r.commit, cmd == 4);
         break;
     case 3: CopyToClipboard(hwnd, r.name); break;
+    case 5: NewWorktree(t, ri, -1); break;
     default:
         if (cmd >= 10 && cmd < 10 + (int)deletes.size()) DoDeleteBranch(t, deletes[(size_t)cmd - 10].local, deletes[(size_t)cmd - 10].remote);
         else if (cmd >= kPushTagCmd && cmd < kPushTagCmd + (int)pushes.size()) t.PushTag(pushes[(size_t)cmd - kPushTagCmd].tag, pushes[(size_t)cmd - kPushTagCmd].remote);
@@ -1702,6 +1748,10 @@ void App::ShowSideMenu(RepoTab& t, int index, float x, float y) {
     const SideItem it = t.side[(size_t)index];
     if ((it.kind == SideKind::Branch || it.kind == SideKind::Tag || it.kind == SideKind::Recent) && it.index >= 0) {
         ShowRefMenu(t, it.index, x, y);
+        return;
+    }
+    if (it.kind == SideKind::Worktree && it.index >= 0) {
+        ShowWorktreeMenu(t, it.index, x, y);
         return;
     }
     if (it.kind != SideKind::Stash || it.index < 0) return;
@@ -1756,6 +1806,7 @@ void App::ShowCommitMenu(RepoTab& t, int32_t row, float x, float y) {
     AppendMenuW(m, MF_STRING | busy, 10, L"Create branch here…\tCtrl+B");
     AppendMenuW(m, MF_STRING | busy | ((cm.flags & CF_STASH) ? MF_GRAYED : 0), 13, L"Create tag here…");
     AppendMenuW(m, MF_STRING | busy | ((cm.flags & CF_STASH) ? MF_GRAYED : 0), 11, L"Check out this commit (detached HEAD)");
+    AppendMenuW(m, MF_STRING | (t.CanAddWorktree(-1, c).empty() ? 0 : MF_GRAYED), 14, L"Check out in a new worktree (detached HEAD)…");
     AppendMenuW(m, MF_STRING | busy | ((cm.flags & CF_STASH) || d.unborn ? MF_GRAYED : 0), 12, L"Revert this commit…");
     const std::vector<PushTagChoice> pushes = PushTagChoices(t, c);
     AppendPushTagItems(m, pushes, busy);
@@ -1778,6 +1829,7 @@ void App::ShowCommitMenu(RepoTab& t, int32_t row, float x, float y) {
     case 10: BeginBranchInput(t, c); break;
     case 13: BeginBranchInput(t, c, true); break;
     case 11: t.CheckoutCommit(c); break;
+    case 14: NewWorktree(t, -1, c); break;
     case 12: DoRevert(t, c); break;
     case 1: CopyToClipboard(hwnd, cm.id.Hex()); break;
     case 2: CopyToClipboard(hwnd, cm.id.Hex(7)); break;
@@ -1802,14 +1854,91 @@ void App::ToolAction(int id) {
     case 5: t->Stash(); break;
     case 6: t->Pop(0, false); break;
     case 8: t->Fetch(); break;
-    case 7: {  // Terminal
-        const std::wstring args = L"-d \"" + t->data->root + L"\"";
-        if ((INT_PTR)ShellExecuteW(hwnd, L"open", L"wt.exe", args.c_str(), nullptr, SW_SHOWNORMAL) <= 32)
-            ShellExecuteW(hwnd, L"open", L"cmd.exe", nullptr, t->data->root.c_str(), SW_SHOWNORMAL);
-        break;
-    }
+    case 7: OpenTerminal(t->data->root); break;
     default: break;
     }
+}
+
+// Windows Terminal in that folder, else the command prompt.
+void App::OpenTerminal(const std::wstring& dir) {
+    const std::wstring args = L"-d \"" + dir + L"\"";
+    if ((INT_PTR)ShellExecuteW(hwnd, L"open", L"wt.exe", args.c_str(), nullptr, SW_SHOWNORMAL) <= 32)
+        ShellExecuteW(hwnd, L"open", L"cmd.exe", nullptr, dir.c_str(), SW_SHOWNORMAL);
+}
+
+// ============================================================================ worktrees
+
+void App::ShowWorktreeMenu(RepoTab& t, int wi, float x, float y) {
+    if (!t.data || wi < 0 || wi >= (int)t.data->worktrees.size()) return;
+    const Worktree w = t.data->worktrees[(size_t)wi];  // copied: the data can be reloaded while the menu is open
+    const bool there = !w.prunable && DirExists(w.path);
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (w.current || w.bare || !there ? MF_GRAYED : 0), 1, w.current ? L"Open (it is this one)" : L"Open");
+    AppendMenuW(m, MF_STRING | (there ? 0 : MF_GRAYED), 2, L"Show in File Explorer");
+    AppendMenuW(m, MF_STRING | (there && !w.bare ? 0 : MF_GRAYED), 3, L"Open a terminal here");
+    AppendMenuW(m, MF_STRING, 4, L"Copy path");
+    if (!w.main) {
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | (t.opBusy ? MF_GRAYED : 0), 5, w.locked ? L"Unlock" : L"Lock");
+        AppendMenuW(m, MF_STRING | (t.CanRemoveWorktree(wi).empty() ? 0 : MF_GRAYED), 6, L"Remove worktree…");
+    }
+    const int cmd = Popup(hwnd, m, x, y);
+    DestroyMenu(m);
+    switch (cmd) {
+    case 1: OpenPath(w.path); break;
+    case 2: ShellExecuteW(hwnd, L"open", w.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+    case 3: OpenTerminal(w.path); break;
+    case 4: CopyToClipboard(hwnd, w.path); break;
+    case 5: t.LockWorktree(w.path, !w.locked); break;
+    case 6: DoRemoveWorktree(t, w.path); break;
+    default: break;
+    }
+    Invalidate();
+}
+
+void App::OpenWorktree(RepoTab& t, int wi) {
+    if (!t.data || wi < 0 || wi >= (int)t.data->worktrees.size()) return;
+    const Worktree& w = t.data->worktrees[(size_t)wi];
+    if (w.current || w.bare) return;
+    if (w.prunable || !DirExists(w.path)) {
+        ShowToast(L"The worktree " + w.Name() + L" is missing", L"Its folder, " + w.path + L", is gone. Remove the worktree to forget it.", true);
+        return;
+    }
+    OpenPath(w.path);
+}
+
+void App::NewWorktree(RepoTab& t, int ref, int32_t commit) {
+    if (const std::wstring why = t.CanAddWorktree(ref, commit); !why.empty()) {
+        ShowToast(L"Can't create the worktree", why, true);
+        return;
+    }
+    const WorktreeFor what = t.WorktreeTarget(ref, commit);  // by name: the data may be read again meanwhile
+    const std::wstring title = WorktreeFolderHelp(t, ref, commit);
+    std::shared_ptr<RepoTab> keep = PtrOf(&t);
+    const std::wstring parent = PickFolder(hwnd, title.c_str(), L"Create worktree here", t.WorktreeParent());
+    if (parent.empty() || !keep) return;
+    if (const std::wstring err = keep->AddWorktree(parent, what); !err.empty()) ShowToast(L"Couldn't create the worktree", err, true);
+    Invalidate();
+}
+
+void App::DoRemoveWorktree(RepoTab& t, const std::wstring& path) {
+    const int wi = t.WorktreeOf(path);
+    if (wi < 0) return;
+    if (const std::wstring why = t.CanRemoveWorktree(wi); !why.empty()) {
+        ShowToast(L"Can't remove the worktree", why, true);
+        return;
+    }
+    std::weak_ptr<RepoTab> wk = PtrOf(&t);
+    ShowDialog(RemoveWorktreePrompt(t, wi), [this, wk, path](int b) {
+        auto tab = wk.lock();
+        if (!tab || b != 0) return;
+        // A tab showing it goes first: its folder can't be deleted while Mangrove watches it.
+        for (int k = (int)tabs.size() - 1; k >= 0; --k) {
+            const RepoTab& other = *tabs[(size_t)k];
+            if (&other != tab.get() && !other.IsStart() && (SamePath(other.path, path) || (other.data && SamePath(other.data->root, path)))) CloseTab(k);
+        }
+        tab->RemoveWorktree(path, false);
+    });
 }
 
 // ============================================================================ settings

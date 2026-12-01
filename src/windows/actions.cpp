@@ -263,6 +263,21 @@ void App::OnSessionEvent(RepoTab& t, SessionEvent e) {
                    });
         break;
     }
+    case SessionEvent::WorktreeHasChanges: {
+        std::weak_ptr<RepoTab> wk = PtrOf(&t);
+        const std::wstring path = t.worktreeAsked;
+        ShowDialog(WorktreeChangesPrompt(path), [wk, path](int b) {
+            if (auto tab = wk.lock(); tab && b == 0) tab->RemoveWorktree(path, true);
+        });
+        break;
+    }
+    case SessionEvent::OpenWorktree:
+        if (!t.openWorktree.empty()) {
+            const std::wstring path = t.openWorktree;  // OpenPath may add a tab: copied first
+            t.openWorktree.clear();
+            OpenPath(path);
+        }
+        break;
     default:
         break;
     }

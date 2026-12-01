@@ -166,6 +166,10 @@ static constexpr NSEventModifierFlags kCmd = NSEventModifierFlagCommand, kShift 
     [c.window makeKeyAndOrderFront:nil];
 }
 
+- (void)closeRepository:(NSString*)path {
+    if (MGRepoWindowController* c = [self controllerFor:path]) [c.window close];
+}
+
 // The close button closes a window with all its tabs, one after the other. Once they all did, the closed ones are
 // forgotten while other windows stay open; when none is left, the tabs to reopen stay as they were: closing the last
 // window keeps the session, as quitting does (and as closing the window does on Windows and Linux).

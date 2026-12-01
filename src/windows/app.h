@@ -55,15 +55,16 @@ struct Scroller {
 // Scrollbar thumb geometry (shared by painting and dragging). False when nothing to scroll.
 bool ScrollThumb(const RectF& area, const Scroller& s, RectF& thumb);
 
-// Items of the navigation pane: pages, expandable sections with their branches, tags, stashes, remotes and
-// submodules, and the recent branches.
-enum class SideKind : uint8_t { Page, Header, Folder, Remote, Branch, Tag, Stash, Submodule, Divider, Caption, Recent, Empty };
+// Items of the navigation pane: pages, expandable sections with their branches, worktrees, tags, stashes, remotes
+// and submodules, and the recent branches.
+enum class SideKind : uint8_t { Page, Header, Folder, Remote, Branch, Tag, Stash, Submodule, Worktree, Divider, Caption, Recent, Empty };
 
 struct SideItem {
     SideKind kind = SideKind::Empty;
-    uint8_t depth = 0, section = 0;  // section: 0 branches, 1 remotes, 2 stashes, 3 tags, 4 submodules; page: 0 changes, 1 history
+    // section: 0 branches, 1 remotes, 2 stashes, 3 tags, 4 submodules, 5 worktrees; page: 0 changes, 1 history
+    uint8_t depth = 0, section = 0;
     bool expanded = false, head = false;
-    int32_t index = -1;  // ref, stash or submodule index
+    int32_t index = -1;  // ref, stash, submodule or worktree index
     int count = 0;
     float top = 0, h = 0;  // position in the pane, DIP
     std::wstring text, sub, key;
@@ -341,6 +342,13 @@ public:
     void ShowCommitMenu(RepoTab& t, int32_t row, float x, float y);
     void ShowSideMenu(RepoTab& t, int index, float x, float y);
     void ShowRefMenu(RepoTab& t, int refIndex, float x, float y);
+    void ShowWorktreeMenu(RepoTab& t, int worktree, float x, float y);
+    void OpenTerminal(const std::wstring& dir);
+    // Worktrees: a new one for a branch or a commit (a folder picker first), opening one, removing one (asked first;
+    // a tab showing it closes).
+    void NewWorktree(RepoTab& t, int ref, int32_t commit);
+    void OpenWorktree(RepoTab& t, int worktree);
+    void DoRemoveWorktree(RepoTab& t, const std::wstring& path);
     void ShowSectionMenu(RepoTab& t, int section, const RectF& r);
     void ShowMoreMenu(const RectF& r);
     void ShowScopeMenu(const RectF& r);

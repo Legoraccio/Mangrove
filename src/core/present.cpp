@@ -39,10 +39,29 @@ std::wstring LabelText(const RepoData& d, const Label& L) {
     return L.text;
 }
 
-std::wstring HistorySubtitle(const RepoData& d) {
+std::wstring HistorySubtitle(const RepoData& d, int64_t fetchedAt) {
     std::wstring s = !d.headBranch.empty() ? d.headBranch : d.detached ? L"HEAD detached at " + d.headOid.Hex(7) : L"no commits yet";
     s += L" · " + Plural(d.commits.size() - d.stashes.size(), L"commit", L"commits");
-    if (!d.remotes.empty() && d.fetchTime > 0) s += L" · fetched " + FormatRelative(d.fetchTime);
+    const int64_t fetched = std::max(d.fetchTime, fetchedAt);
+    if (!d.remotes.empty() && fetched > 0) s += L" · fetched " + FormatRelative(fetched);
+    return s;
+}
+
+std::wstring WorktreeNote(const Worktree& w) {
+    if (w.prunable) return L"missing";
+    std::wstring s = w.bare ? std::wstring(L"bare") : !w.branch.empty() ? (w.branch == w.Name() ? std::wstring() : w.branch) : w.head.IsZero() ? std::wstring() : w.head.Hex(7);
+    if (w.locked) s += s.empty() ? L"locked" : L" · locked";
+    return s;
+}
+
+std::wstring WorktreeTip(const Worktree& w) {
+    std::wstring s = w.path;
+    if (w.prunable) s += L"\nThe folder is gone: remove the worktree to forget it.";
+    else if (w.bare) s += L"\nThe repository, without a working tree";
+    else if (!w.branch.empty()) s += L"\nOn " + w.branch;
+    else if (!w.head.IsZero()) s += L"\nHEAD detached at " + w.head.Hex(7);
+    if (w.locked) s += w.lockReason.empty() ? std::wstring(L"\nLocked") : L"\nLocked: " + w.lockReason;
+    if (w.current) s += L"\nOpen here";
     return s;
 }
 
@@ -210,9 +229,10 @@ std::vector<DeleteChoice> DeleteChoices(const RepoSession& s, int ref) {
     const BranchPair pair = s.PairOf(ref);
     const Ref* loc = RefOf(d, pair.local, RefKind::Local);
     const Ref* rem = RefOf(d, pair.remote, RefKind::Remote);
-    if (loc) out.push_back({ L"Delete " + loc->name, loc->name, L"", !loc->head });
+    const bool canGo = loc && !loc->head && loc->worktree < 0;  // git keeps a branch checked out, here or in another worktree
+    if (loc) out.push_back({ L"Delete " + loc->name, loc->name, L"", canGo });
     if (rem) out.push_back({ L"Delete " + rem->name, L"", rem->name, true });
-    if (loc && rem) out.push_back({ L"Delete " + loc->name + L" and " + rem->name, loc->name, rem->name, !loc->head });
+    if (loc && rem) out.push_back({ L"Delete " + loc->name + L" and " + rem->name, loc->name, rem->name, canGo });
     return out;
 }
 
@@ -231,6 +251,50 @@ std::vector<PushTagChoice> PushTagChoices(const RepoSession& s, int32_t commit, 
         for (const std::wstring& remote : remotes)
             if (out.size() < 6) out.push_back({ tag, remote });
     return out;
+}
+
+Prompt RemoveWorktreePrompt(const RepoSession& s, int i) {
+    Prompt p;
+    p.buttons = { L"Remove", L"Cancel" };
+    p.defaultButton = 1;
+    p.danger = 0;
+    if (!s.data || i < 0 || i >= (int)s.data->worktrees.size()) return p;
+    const RepoData& d = *s.data;
+    const Worktree& w = d.worktrees[(size_t)i];
+    p.title = L"Remove the worktree “" + w.Name() + L"”?";
+    if (w.prunable) {
+        p.message = L"Its folder, " + w.path + L", is gone already: Git forgets the worktree";
+        p.message += w.branch.empty() ? std::wstring(L".") : L", and " + w.branch + L" can be checked out elsewhere again.";
+        int gone = 0;
+        for (const Worktree& x : d.worktrees) gone += x.prunable && !x.locked;
+        if (gone > 1) p.message += L" The other worktrees whose folder is gone are forgotten too.";
+        return p;
+    }
+    p.message = L"Its folder, " + w.path + L", is deleted from the disk.";
+    if (!w.branch.empty()) p.message += L" The branch " + w.branch + L" stays.";
+    else if (w.commit < 0 && !d.headOnly && !w.head.IsZero())
+        p.message += L"\n\nIts HEAD is detached at " + w.head.Hex(7) + L", a commit no branch or tag has here: it will be hard to find afterwards.";
+    return p;
+}
+
+Prompt WorktreeChangesPrompt(const std::wstring& path) {
+    Prompt p;
+    p.title = L"Remove the worktree “" + BaseName(path) + L"” with its changes?";
+    p.message = L"It has changes that aren't committed, or files Git doesn't track. They are deleted with its folder, " + path +
+                L". This can't be undone.";
+    p.buttons = { L"Remove anyway", L"Cancel" };
+    p.defaultButton = 1;
+    p.danger = 0;
+    return p;
+}
+
+std::wstring AutoFetchHelp() {
+    return L"When Mangrove comes to the front, the remotes of the repository on screen are fetched if the last fetch is more than "
+           L"5 minutes old. Quietly: nothing asks for a password, and a failure only waits for the next time.";
+}
+
+std::wstring WorktreeFolderHelp(const RepoSession& s, int ref, int32_t commit) {
+    return L"Choose where the worktree goes: Mangrove makes the folder “" + s.NewWorktreeName(ref, commit) + L"” in it.";
 }
 
 Prompt RemoveAccountPrompt(const Account& a) {

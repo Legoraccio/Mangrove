@@ -526,6 +526,22 @@ static NSView* MessageView(NSString* title, NSString* detail, BOOL spinner, NSAr
         });
         break;
     }
+    case SessionEvent::WorktreeHasChanges: {
+        std::weak_ptr<RepoSession> wk = _session;
+        const std::wstring path = s->worktreeAsked;
+        RunPrompt(self.window, WorktreeChangesPrompt(path), ^(int b) {
+            std::shared_ptr<RepoSession> session = wk.lock();
+            if (session && b == 0) session->RemoveWorktree(path, true);
+        });
+        break;
+    }
+    case SessionEvent::OpenWorktree:
+        if (!s->openWorktree.empty()) {
+            NSString* path = NS(s->openWorktree);
+            s->openWorktree.clear();
+            [App() openRepository:path from:self];
+        }
+        break;
     }
     [self updateTitle];
     [self.window.toolbar validateVisibleItems];
@@ -574,11 +590,11 @@ static NSView* MessageView(NSString* title, NSString* detail, BOOL spinner, NSAr
         sub = [NS(s->opLabel) stringByAppendingString:@"…"];
         if (!s->opProgress.empty()) sub = [sub stringByAppendingFormat:@"  %@", NS(s->opProgress)];
     } else if (s && s->data) {
-        sub = NS(HistorySubtitle(*s->data));
+        sub = NS(HistorySubtitle(*s->data, s->fetchedAt));
     }
     if (![w.title isEqualToString:title]) w.title = title;
     if (![w.subtitle isEqualToString:sub]) w.subtitle = sub;
-    if (s && (s->opBusy || s->loading)) [_spinner startAnimation:nil];
+    if (s && (s->opBusy || s->loading || s->autoFetching)) [_spinner startAnimation:nil];
     else [_spinner stopAnimation:nil];
 }
 
@@ -804,6 +820,8 @@ static NSView* MessageView(NSString* title, NSString* detail, BOOL spinner, NSAr
     [self add:m title:@"New Branch Here…" action:@selector(menuNewBranch:) tag:c enabled:!busy];
     [self add:m title:@"New Tag Here…" action:@selector(menuNewTag:) tag:c enabled:!busy && !stash];
     [self add:m title:@"Check Out This Commit (Detached HEAD)" action:@selector(menuCheckoutDetached:) tag:c enabled:!busy && !stash];
+    [self add:m title:@"Check Out in New Worktree (Detached HEAD)…" action:@selector(menuNewWorktreeCommit:) tag:c
+        enabled:s->CanAddWorktree(-1, c).empty()];
     [self add:m title:@"Revert This Commit…" action:@selector(menuRevert:) tag:c enabled:!busy && !stash && !d.unborn];
     [self addPushTags:m commit:c ref:-1];
     [m addItem:NSMenuItem.separatorItem];
@@ -833,7 +851,14 @@ static NSView* MessageView(NSString* title, NSString* detail, BOOL spinner, NSAr
     } else if (r.kind == RefKind::Tag) {
         checkout = @"Check Out (Detached HEAD)";
     }
-    [self add:m title:checkout action:@selector(menuCheckoutRef:) tag:ri enabled:!busy && !r.head];
+    if (const int wt = s->WorktreeOfRef(ri); wt >= 0) {  // checked out in another worktree: that one opens
+        const Worktree& w = d.worktrees[(size_t)wt];
+        [self add:m title:[@"Open Worktree " stringByAppendingString:NS(w.Name())] action:@selector(menuCheckoutRef:) tag:ri enabled:!w.prunable];
+    } else {
+        [self add:m title:checkout action:@selector(menuCheckoutRef:) tag:ri enabled:!busy && !r.head];
+    }
+    [self add:m title:r.kind == RefKind::Tag ? @"Check Out in New Worktree (Detached HEAD)…" : @"Check Out in New Worktree…"
+        action:@selector(menuNewWorktreeRef:) tag:ri enabled:s->CanAddWorktree(ri, -1).empty()];
     [self add:m title:@"New Branch Here…" action:@selector(menuNewBranch:) tag:r.commit enabled:!busy && r.commit >= 0];
     [self add:m title:@"New Tag Here…" action:@selector(menuNewTag:) tag:r.commit enabled:!busy && r.commit >= 0];
     [self addPushTags:m commit:r.commit ref:ri];
@@ -860,6 +885,101 @@ static NSView* MessageView(NSString* title, NSString* detail, BOOL spinner, NSAr
     [m addItem:NSMenuItem.separatorItem];
     [self add:m title:@"Delete Stash…" action:@selector(menuDropStash:) tag:index enabled:!busy];
 }
+
+- (void)fillWorktreeMenu:(NSMenu*)m worktree:(int)index {
+    [m removeAllItems];
+    m.autoenablesItems = NO;
+    RepoSession* s = _session.get();
+    if (!s || !s->data || index < 0 || index >= (int)s->data->worktrees.size()) return;
+    const Worktree& w = s->data->worktrees[(size_t)index];
+    const bool there = !w.prunable && DirExists(w.path);
+    NSString* path = NS(w.path);
+    [self add:m title:@"Open" action:@selector(menuOpenWorktree:) tag:index enabled:!w.current && !w.bare && there];
+    [self add:m title:@"Show in Finder" action:@selector(menuRevealPath:) tag:0 enabled:there].representedObject = path;
+    [self add:m title:@"Open in Terminal" action:@selector(menuTerminalPath:) tag:0 enabled:there && !w.bare].representedObject = path;
+    [self add:m title:@"Copy Path" action:@selector(menuCopyText:) tag:0 enabled:YES].representedObject = path;
+    if (w.main) return;
+    [m addItem:NSMenuItem.separatorItem];
+    [self add:m title:w.locked ? @"Unlock" : @"Lock" action:@selector(menuLockWorktree:) tag:w.locked ? 0 : 1 enabled:!s->opBusy].representedObject = path;
+    [self add:m title:@"Remove Worktree…" action:@selector(menuRemoveWorktree:) tag:0 enabled:s->CanRemoveWorktree(index).empty()]
+        .representedObject = path;
+}
+
+- (void)openWorktree:(int)index {
+    RepoSession* s = _session.get();
+    if (!s || !s->data || index < 0 || index >= (int)s->data->worktrees.size()) return;
+    const Worktree& w = s->data->worktrees[(size_t)index];
+    if (w.current || w.bare) return;
+    if (w.prunable || !DirExists(w.path)) {
+        [_center.banner showTitle:[NSString stringWithFormat:@"The worktree %@ is missing", NS(w.Name())]
+                          message:[NSString stringWithFormat:@"Its folder, %@, is gone. Remove the worktree to forget it.", NS(w.path)]
+                            error:YES];
+        return;
+    }
+    [App() openRepository:NS(w.path) from:self];
+}
+
+// Asks first; a tab showing the worktree closes before its folder goes.
+- (void)removeWorktree:(const std::wstring&)path {
+    RepoSession* s = _session.get();
+    if (!s || !s->data) return;
+    const int index = s->WorktreeOf(path);
+    if (index < 0) return;
+    const std::wstring why = s->CanRemoveWorktree(index);
+    if (!why.empty()) {
+        [_center.banner showTitle:@"Can't remove the worktree" message:NS(why) error:YES];
+        return;
+    }
+    std::weak_ptr<RepoSession> wk = _session;
+    const std::wstring p = path;
+    RunPrompt(self.window, RemoveWorktreePrompt(*s, index), ^(int b) {
+        std::shared_ptr<RepoSession> session = wk.lock();
+        if (!session || b != 0) return;
+        [App() closeRepository:NS(p)];
+        session->RemoveWorktree(p, false);
+    });
+}
+
+// A folder picker over the window: the worktree's own folder is made in the one chosen.
+- (void)newWorktreeForRef:(int)ref commit:(int32_t)commit {
+    RepoSession* s = _session.get();
+    if (!s || !s->data || self.window.attachedSheet) return;
+    const std::wstring why = s->CanAddWorktree(ref, commit);
+    if (!why.empty()) {
+        [_center.banner showTitle:@"Can't create the worktree" message:NS(why) error:YES];
+        return;
+    }
+    const WorktreeFor what = s->WorktreeTarget(ref, commit);  // by name: the data may be read again meanwhile
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = YES;
+    panel.canChooseFiles = NO;
+    panel.canCreateDirectories = YES;
+    panel.allowsMultipleSelection = NO;
+    panel.prompt = @"Create Worktree";
+    panel.message = NS(WorktreeFolderHelp(*s, ref, commit));
+    panel.directoryURL = [NSURL fileURLWithPath:NS(s->WorktreeParent()) isDirectory:YES];
+    std::weak_ptr<RepoSession> wk = _session;
+    __weak MGCenterController* center = _center;
+    __weak NSOpenPanel* weakPanel = panel;
+    [panel beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse r) {
+                      std::shared_ptr<RepoSession> session = wk.lock();
+                      NSURL* url = weakPanel.URL;
+                      if (r != NSModalResponseOK || !session || !url) return;
+                      const std::wstring err = session->AddWorktree(WS(url.path), what);
+                      if (!err.empty()) [center.banner showTitle:@"Couldn't create the worktree" message:NS(err) error:YES];
+                  }];
+}
+
+- (void)menuNewWorktreeRef:(NSMenuItem*)i { [self newWorktreeForRef:(int)i.tag commit:-1]; }
+- (void)menuNewWorktreeCommit:(NSMenuItem*)i { [self newWorktreeForRef:-1 commit:(int32_t)i.tag]; }
+- (void)menuOpenWorktree:(NSMenuItem*)i { [self openWorktree:(int)i.tag]; }
+- (void)menuRevealPath:(NSMenuItem*)i { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:i.representedObject isDirectory:YES]]; }
+- (void)menuTerminalPath:(NSMenuItem*)i { [self openTerminalAt:i.representedObject]; }
+- (void)menuLockWorktree:(NSMenuItem*)i {
+    if (_session) _session->LockWorktree(WS(i.representedObject), i.tag == 1);
+}
+- (void)menuRemoveWorktree:(NSMenuItem*)i { [self removeWorktree:WS(i.representedObject)]; }
 
 - (void)menuReview:(NSMenuItem*)i { [self reviewChanges]; }
 - (void)menuNewBranch:(NSMenuItem*)i { [self newBranchAt:(int32_t)i.tag]; }
@@ -959,10 +1079,13 @@ static NSView* MessageView(NSString* title, NSString* detail, BOOL spinner, NSAr
 }
 
 - (IBAction)openTerminal:(id)sender {
-    if (!_session || !_session->data) return;
+    if (_session && _session->data) [self openTerminalAt:NS(_session->data->root)];
+}
+
+- (void)openTerminalAt:(NSString*)path {
     NSURL* terminal = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.Terminal"];
     if (!terminal) return;
-    [NSWorkspace.sharedWorkspace openURLs:@[ [NSURL fileURLWithPath:NS(_session->data->root) isDirectory:YES] ]
+    [NSWorkspace.sharedWorkspace openURLs:@[ [NSURL fileURLWithPath:path isDirectory:YES] ]
                      withApplicationAtURL:terminal
                             configuration:[NSWorkspaceOpenConfiguration configuration]
                         completionHandler:nil];
@@ -1234,6 +1357,10 @@ static NSView* MessageView(NSString* title, NSString* detail, BOOL spinner, NSAr
 
 - (void)windowDidBecomeKey:(NSNotification*)note {
     [App() saveSettings];  // the active tab
+    if (_session) {  // the window, or this tab of it, came to the front
+        _session->CheckForChanges();
+        _session->AutoFetch();  // when the last fetch is more than 5 minutes old
+    }
 }
 
 @end

@@ -87,6 +87,10 @@ bool DirExists(const std::wstring& p) {
 
 bool FileExists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
+bool SamePath(const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.c_str(), (int)a.size(), b.c_str(), (int)b.size(), TRUE) == CSTR_EQUAL;
+}
+
 bool StatFile(const std::wstring& path, int64_t* mtime, uint64_t* stamp) {
     WIN32_FILE_ATTRIBUTE_DATA a;
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) return false;
@@ -274,14 +278,34 @@ static std::vector<wchar_t> EnvWith(const std::vector<std::string>& extra) {
     return block;
 }
 
+// "Could not start git.exe: <what Windows says> (error 1450)."
+static std::string StartError(DWORD e) {
+    wchar_t* buf = nullptr;
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+    DWORD n = FormatMessageW(flags, nullptr, e, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), (LPWSTR)&buf, 0, nullptr);
+    if (!n) n = FormatMessageW(flags, nullptr, e, 0, (LPWSTR)&buf, 0, nullptr);  // no English messages on this system
+    std::wstring why = n && buf ? TrimW(buf) : std::wstring();
+    if (buf) LocalFree(buf);
+    while (!why.empty() && why.back() == L'.') why.pop_back();
+    return "Could not start git.exe" + (why.empty() ? std::string() : ": " + Narrow(why)) + " (error " + std::to_string(e) + ").";
+}
+
 int RunProcess(const std::wstring& exe, const std::wstring& args, const std::wstring& cwd, std::string* out, std::string* err,
                const Sink& sink, const Sink& errSink, const std::vector<std::string>& env) {
     const std::vector<wchar_t> customEnv = env.empty() ? std::vector<wchar_t>() : EnvWith(env);
     const wchar_t* envBlock = env.empty() ? GitEnv().data() : customEnv.data();
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     HANDLE outR = nullptr, outW = nullptr, errR = nullptr, errW = nullptr;
-    if (!CreatePipe(&outR, &outW, &sa, 1 << 20)) return -1;
-    if (!CreatePipe(&errR, &errW, &sa, 1 << 16)) { CloseHandle(outR); CloseHandle(outW); return -1; }
+    if (!CreatePipe(&outR, &outW, &sa, 1 << 20)) {
+        if (err) *err = StartError(GetLastError());
+        return -1;
+    }
+    if (!CreatePipe(&errR, &errW, &sa, 1 << 16)) {
+        if (err) *err = StartError(GetLastError());
+        CloseHandle(outR);
+        CloseHandle(outW);
+        return -1;
+    }
     SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(errR, HANDLE_FLAG_INHERIT, 0);
     HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
@@ -320,7 +344,7 @@ int RunProcess(const std::wstring& exe, const std::wstring& args, const std::wst
             *err = startErr == ERROR_DIRECTORY || startErr == ERROR_PATH_NOT_FOUND || startErr == ERROR_FILE_NOT_FOUND
                        ? (GetFileAttributesW(cwd.c_str()) == INVALID_FILE_ATTRIBUTES ? "The folder does not exist."
                                                                                      : "git.exe was not found. Install Git for Windows.")
-                       : "Could not start git.exe.";
+                       : StartError(startErr);
         }
         return -1;
     }
@@ -493,6 +517,8 @@ struct RepoWatcher::Impl {
     HANDLE stopEvent = nullptr;
     std::thread thread;
     void Run();
+    enum Result { Stopped, CouldNotStart, Broke };
+    Result Watch(bool again);
 };
 
 RepoWatcher::RepoWatcher(const std::wstring& r, std::function<void()> cb) : impl(std::make_unique<Impl>()) {
@@ -523,10 +549,24 @@ static bool Relevant(const uint8_t* buf, DWORD bytes) {
     return false;
 }
 
+// Watching stops when Windows reports an error (the folder away for a moment, a disk waking up): it starts again,
+// waiting longer each time it can't, and then reports a change, since what happened meanwhile went unseen.
 void RepoWatcher::Impl::Run() {
+    DWORD pause = 1000;
+    for (bool again = false;; again = true) {
+        const Result r = Watch(again);
+        if (r == Stopped) return;
+        pause = r == Broke ? 1000 : std::min<DWORD>(pause * 2, 60000);
+        if (WaitForSingleObject(stopEvent, pause) == WAIT_OBJECT_0) return;
+    }
+}
+
+RepoWatcher::Impl::Result RepoWatcher::Impl::Watch(bool again) {
     HANDLE dir = CreateFileW(root.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-    if (dir == INVALID_HANDLE_VALUE) return;
+    if (dir == INVALID_HANDLE_VALUE) return CouldNotStart;
+    bool reported = !again, watched = false;
+    Result result = Broke;
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::vector<DWORD> storage(64 * 1024 / sizeof(DWORD));  // DWORD-aligned, as the API requires
@@ -540,11 +580,18 @@ void RepoWatcher::Impl::Run() {
         if (!issued) {
             ResetEvent(ov.hEvent);
             if (!ReadDirectoryChangesW(dir, buf, bufSize, TRUE, filter, nullptr, &ov, nullptr)) break;
-            issued = true;
+            issued = watched = true;
+            if (!reported) {  // watching again after an error: what changed meanwhile wasn't seen
+                reported = true;
+                onChange();
+            }
         }
         const DWORD w = WaitForMultipleObjects(2, handles, FALSE, pending ? 350 : INFINITE);
-        if (w == WAIT_OBJECT_0 + 1) break;  // stop
-        if (w == WAIT_TIMEOUT) {           // quiet period elapsed: report once
+        if (w == WAIT_OBJECT_0 + 1) {  // stop
+            result = Stopped;
+            break;
+        }
+        if (w == WAIT_TIMEOUT) {  // quiet period elapsed: report once
             pending = false;
             onChange();
             continue;
@@ -563,4 +610,7 @@ void RepoWatcher::Impl::Run() {
     }
     CloseHandle(ov.hEvent);
     CloseHandle(dir);
+    if (result == Stopped) return result;
+    if (pending) onChange();  // seen, not reported yet
+    return watched ? Broke : CouldNotStart;
 }

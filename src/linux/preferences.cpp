@@ -78,6 +78,16 @@ GtkWidget* GeneralPage() {
     }), nullptr);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(g1), reopen);
 
+    GtkWidget* gf = Group(page, "Fetch", U8(AutoFetchHelp()));
+    GtkWidget* fetch = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(fetch), "Fetch Automatically");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(fetch), s.autoFetch);
+    g_signal_connect(fetch, "notify::active", G_CALLBACK(+[](GObject* o, GParamSpec*, gpointer) {
+        AppSettings().autoFetch = adw_switch_row_get_active(ADW_SWITCH_ROW(o));
+        Saved();
+    }), nullptr);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(gf), fetch);
+
     GtkWidget* g2 = Group(page, "Pull", U8(PullModeHelp()));
     std::vector<std::string> modes;
     for (const std::wstring& m : PullModeLabels()) modes.push_back(U8(m));

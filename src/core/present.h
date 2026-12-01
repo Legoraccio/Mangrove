@@ -10,7 +10,10 @@ const Ref* HeadRef(const RepoData& d);  // the checked-out branch, or null
 std::wstring CommitSubject(const RepoData& d, const Commit& c);  // a stash's message, else the commit's subject
 std::wstring CommitMeta(const RepoData& d, const Commit& c);     // "Ada · 5 minutes ago · " (the short id follows)
 std::wstring LabelText(const RepoData& d, const Label& L);       // a branch or tag chip
-std::wstring HistorySubtitle(const RepoData& d);                  // "main · 1,234 commits · fetched 5 minutes ago"
+// "main · 1,234 commits · fetched 5 minutes ago"; fetchedAt: RepoSession::fetchedAt, when that is later
+std::wstring HistorySubtitle(const RepoData& d, int64_t fetchedAt = 0);
+std::wstring WorktreeNote(const Worktree& w);  // beside its name: its branch (when not the same), "1a2b3c4" when detached, "locked", "missing"
+std::wstring WorktreeTip(const Worktree& w);   // its folder, what is checked out there, locked or gone
 std::wstring WipSummary(const RepoData& d, const WorkStatus* st); // "3 unstaged · 1 staged · on main"
 std::wstring LineDelta(int32_t added, int32_t deleted);           // "+3 −1"; empty when nothing (or unknown)
 std::wstring FilesSummary(const CommitDetails& det);              // "12 files · +34 −5"
@@ -34,6 +37,10 @@ Prompt DiscardPrompt(const FileChange& f);         // Discard / Cancel
 Prompt RevertPrompt(const RepoData& d, int32_t commit);  // Revert / Cancel
 Prompt DiscardPatchPrompt(const PatchJob& job, const std::wstring& path);  // Discard / Cancel
 Prompt RemoveAccountPrompt(const Account& a);      // Remove / Cancel
+Prompt RemoveWorktreePrompt(const RepoSession& s, int worktree);  // Remove / Cancel, before RepoSession::RemoveWorktree
+Prompt WorktreeChangesPrompt(const std::wstring& path);           // Remove anyway / Cancel: git kept it for its changes
+// What the folder picker of a new worktree says (see RepoSession::NewWorktreeFolder).
+std::wstring WorktreeFolderHelp(const RepoSession& s, int ref, int32_t commit);
 // Delete / Cancel, before RepoSession::DeleteBranch (by name; empty for the branch that stays).
 Prompt DeleteBranchPrompt(const RepoSession& s, const std::wstring& local, const std::wstring& remote);
 
@@ -55,5 +62,6 @@ std::vector<PushTagChoice> PushTagChoices(const RepoSession& s, int32_t commit, 
 // Settings
 const std::vector<std::wstring>& PullModeLabels();  // by Settings::pullMode
 std::wstring PullModeHelp();
+std::wstring AutoFetchHelp();  // the "Fetch automatically" setting
 std::wstring AccountsIntro();   // what an account is for, and where its token is kept
 std::wstring TrustedHelp();     // what the trusted folders are

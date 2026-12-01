@@ -13,6 +13,7 @@ public:
     std::vector<std::wstring> tabs;     // repositories open at exit
     int activeTab = 0;
     bool restoreTabs = true;            // reopen them at launch
+    bool autoFetch = true;              // fetch when a window comes to the front and the last fetch is 5+ minutes old
     std::vector<std::wstring> accounts;  // see accounts.h (no secrets here)
 
     void Load();

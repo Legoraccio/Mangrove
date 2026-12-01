@@ -267,6 +267,11 @@ public:
     void FillCommitMenu(Menu& m, int32_t commit);  // -1: the uncommitted changes
     void FillRefMenu(Menu& m, int ref);
     void FillStashMenu(Menu& m, int index);
+    void FillWorktreeMenu(Menu& m, int index);
+    void OpenWorktree(int index);                   // in a tab of its own
+    void RemoveWorktree(const std::wstring& path);  // asks first; a tab showing it closes
+    void NewWorktree(int ref, int32_t commit);      // where: a folder dialog first
+    void WindowActivated();                         // the window, or this tab of it, came to the front
     void Notify(const std::wstring& title, const std::wstring& message, bool error);
     void Escape();      // Esc: drops the selected lines, then closes the diff
     void Refresh();
@@ -313,6 +318,7 @@ void UpdateWindow(GtkWidget* window);  // the current tab's state: title, button
 GtkWidget* ActiveMainWindow();
 std::vector<GtkWidget*> MainWindows();
 void OpenRepository(const std::wstring& path, GtkWidget* window);  // in a tab of window (the start page becomes it)
+void CloseRepository(const std::wstring& path);                    // the tabs showing it, in every window
 void ChooseRepository(GtkWidget* window);                         // the folder dialog
 void ShowClone(GtkWidget* window);                                // the clone dialog (clone.cpp); the clone opens in window
 void SaveTabs(GtkWidget* closing = nullptr);                      // the tabs to reopen (without those of a closing window)

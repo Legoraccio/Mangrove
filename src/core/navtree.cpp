@@ -104,7 +104,10 @@ std::vector<int> RecentBranches(const RepoData& d, size_t max) {
 
 std::wstring RefNote(const RepoData& d, const Label& L) {
     if (L.tag) return L"tag";
-    const std::wstring head = L.head ? L"checked out \u00B7 " : L"";
+    std::wstring head = L.head ? L"checked out \u00B7 " : L"";
+    if (L.local && L.ref >= 0 && L.ref < (int32_t)d.refs.size())
+        if (const int32_t wt = d.refs[(size_t)L.ref].worktree; wt >= 0 && wt < (int32_t)d.worktrees.size())
+            head = L"checked out in " + d.worktrees[(size_t)wt].Name() + L" \u00B7 ";
     if (L.local && L.remote) {
         const std::wstring remote = L.remoteRef >= 0 ? d.refs[(size_t)L.remoteRef].remote : L"the remote";
         return head + L"here and on " + remote;

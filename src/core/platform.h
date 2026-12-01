@@ -29,6 +29,7 @@ std::wstring FormatClock(int64_t unixSec);  // hours and minutes, as the user's 
 // ---------------------------------------------------------------- files
 bool DirExists(const std::wstring& path);
 bool FileExists(const std::wstring& path);
+bool SamePath(const std::wstring& a, const std::wstring& b);  // the same name, as the system compares them (case-insensitive on Windows)
 // Last write time (unix seconds) and a value that changes whenever the file does. False when missing.
 bool StatFile(const std::wstring& path, int64_t* mtime, uint64_t* stamp);
 // Entries of a folder (without "." and ".."), with a change stamp each.

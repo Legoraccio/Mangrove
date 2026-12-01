@@ -36,7 +36,7 @@ struct SZone {
     int a = 0;
 };
 
-enum : int { kReopen, kDetails, kNavIcons };       // toggles
+enum : int { kReopen, kDetails, kNavIcons, kAutoFetch };  // toggles
 enum : int { kPull, kDiffs, kTheme };              // choices (drop-down lists)
 enum : int { kNoField, kServer, kToken };          // text boxes
 enum : int { kInfo, kError, kSuccess, kWarning };  // how the token check went
@@ -682,6 +682,8 @@ void SettingsWindow::PaintGeneral(float& y) {
     RectF c = Card(y, { 0xE838 }, L"Reopen repositories at launch", L"The tabs that were open when Mangrove closed open again.",
                    DR(100), DR(32));
     ToggleSwitch(c, s.restoreTabs, kReopen);
+    c = Card(y, { 0xE72C }, L"Fetch automatically", AutoFetchHelp(), DR(100), DR(32));
+    ToggleSwitch(c, s.autoFetch, kAutoFetch);
     const std::vector<std::wstring>& pull = PullModeLabels();
     c = Card(y, { 0xE896 }, L"Pull", PullModeHelp(), ChoiceWidth(pull), DR(32));
     ChoiceBox(c, pull[(size_t)std::clamp(s.pullMode, 0, (int)pull.size() - 1)], kPull, true);
@@ -1168,6 +1170,7 @@ void SettingsWindow::Toggle(int id) {
     if (!g_app) return;
     switch (id) {
     case kReopen: AppSettings().restoreTabs = !AppSettings().restoreTabs; break;
+    case kAutoFetch: AppSettings().autoFetch = !AppSettings().autoFetch; break;
     case kDetails: g_app->detailVisible = !g_app->detailVisible; break;
     case kNavIcons: g_app->sideVisible = !g_app->sideVisible; break;
     default: return;

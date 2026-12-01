@@ -125,6 +125,8 @@ extern NSString* const MGSettingsChangedNotification;  // pull mode or diff layo
 - (void)fillCommitMenu:(NSMenu*)menu commit:(int32_t)commit;  // -1: the uncommitted changes
 - (void)fillRefMenu:(NSMenu*)menu ref:(int)ref;
 - (void)fillStashMenu:(NSMenu*)menu stash:(int)index;
+- (void)fillWorktreeMenu:(NSMenu*)menu worktree:(int)index;
+- (void)openWorktree:(int)index;  // in a tab of its own
 
 // menu and toolbar commands
 - (IBAction)cloneRepository:(id)sender;  // the clone sheet; the clone opens in place of the start page, or in a new tab
@@ -171,6 +173,7 @@ void ApplyAppearance();  // light, dark or the system's, as the settings say
 
 @interface MGAppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation>
 - (void)openRepository:(NSString*)path from:(MGRepoWindowController*)origin;
+- (void)closeRepository:(NSString*)path;  // the window or tab showing it, if any
 - (void)windowClosed:(MGRepoWindowController*)controller;
 - (void)saveSettings;
 - (IBAction)newWindow:(id)sender;

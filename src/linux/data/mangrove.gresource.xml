@@ -10,10 +10,12 @@
     <file>icons/scalable/actions/mg-cloud-symbolic.svg</file>
     <file>icons/scalable/actions/mg-fetch-symbolic.svg</file>
     <file>icons/scalable/actions/mg-local-symbolic.svg</file>
+    <file>icons/scalable/actions/mg-lock-symbolic.svg</file>
     <file>icons/scalable/actions/mg-pop-symbolic.svg</file>
     <file>icons/scalable/actions/mg-pull-symbolic.svg</file>
     <file>icons/scalable/actions/mg-push-symbolic.svg</file>
     <file>icons/scalable/actions/mg-stash-symbolic.svg</file>
     <file>icons/scalable/actions/mg-tag-symbolic.svg</file>
+    <file>icons/scalable/actions/mg-worktree-symbolic.svg</file>
   </gresource>
 </gresources>
